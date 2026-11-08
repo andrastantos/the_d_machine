@@ -194,7 +194,7 @@ Calls:
   lit_f: .word f
   ```
 
-- The callee allocates its frame below the return address with `sub $sp, N`. The return address is then at [$sp+N], locals at [$sp+1]..[$sp+N-1]; [$sp] is free, ready for the next call. A function that needs no frame (a leaf without locals) skips this.
+- The callee allocates its frame below the return address with `sub $sp, N`. The return address is then at [$sp+N], locals at [$sp+1]..[$sp+N-1]; [$sp] is free, ready for the next call. A function that needs no frame (a leaf without locals, that calls no byte access helper either; see "Byte pointers") skips this.
 - To return, the callee frees its frame, then loads PC from the return address:
 
   ```
@@ -276,6 +276,7 @@ Data pointers are byte addresses in "LSB" form: the address of an octet is twice
 - Code addresses (function pointers, return addresses, labels) are plain word addresses and can be anywhere in the 64K word address space.
 - The SP holds a word address. The compiler converts between it and byte pointers when it takes the address of a stack object.
 - In assembly, `%bptr(sym)` gives the byte pointer of a symbol (2 * its word address); the linker resolves it with its own relocation (R_TDM_BYTEPTR16). For example `.word %bptr(arr) + 4` initializes a pointer to `arr[2]` of an `int` array.
+- Compiled code reads or writes an octet through a byte pointer with a few instructions when it knows which half of the word the octet is in (from the alignment of the object, or of the type of the pointer to it). Otherwise it calls a helper in libgcc: `__tdm_load8` loads the octet at the byte address in R0, zero extended, into R1; `__tdm_store8` stores the low octet of [$sp-1] at the byte address in R0 and changes R1. Nothing else changes but the return address in [$sp], so a function that calls them has a frame, whose free word takes it. Code linked without the compiler driver needs `-lgcc` for them.
 
 ### The stack scratch word and interrupts
 
