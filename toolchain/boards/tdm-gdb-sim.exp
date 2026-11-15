@@ -1,0 +1,38 @@
+# DejaGnu board for running GDB's testsuite on the TDM simulator
+# ("target sim" in GDB).  The compiler and newlib come from $TDM_TOOLS
+# (default ~/tdm-tools).
+#
+#   make check-gdb RUNTESTFLAGS="--target_board=tdm-gdb-sim gdb.base/..." \
+#     DEJAGNU=~/tcomp/toolchain/boards/site.exp
+
+set_board_info target_install {tdm-elf}
+
+load_generic_config "sim"
+load_base_board_description "basic-sim"
+
+if {[info exists env(TDM_TOOLS)]} {
+    set tdm_tools $env(TDM_TOOLS)
+} else {
+    set tdm_tools "$env(HOME)/tdm-tools"
+}
+set_board_info sim "$tdm_tools/bin/tdm-elf-run"
+set_board_info compiler "$tdm_tools/bin/tdm-elf-gcc"
+
+process_multilib_options ""
+
+set tdm_lib "$tdm_tools/tdm-elf/lib"
+set_board_info cflags  "-isystem $tdm_tools/tdm-elf/include"
+# The driver links with --gc-sections; GDB's tests look at globals that
+# the program never uses, as host linkers keep them.
+set_board_info ldflags "-B$tdm_lib/ -L$tdm_lib -Wl,--no-gc-sections"
+set_board_info ldscript ""
+
+# What the simulator and the TDM port of GDB don't have.
+set_board_info noargs 1
+set_board_info gdb,noargs 1
+set_board_info gdb,nosignals 1
+set_board_info gdb,cannot_call_functions 1
+set_board_info gdb,no_hardware_watchpoints 1
+set_board_info gdb,nofileio 1
+set_board_info gdb,skip_huge_test 1
+set_board_info gdb,timeout 60

@@ -1,0 +1,37 @@
+# DejaGnu board for TDM on the GDB simulator, tdm-elf-run.
+#
+# newlib and libgloss are built separately and installed in
+# $TDM_TOOLS (default ~/tdm-tools), so point the compiler at them.
+#
+#   make check-gcc RUNTESTFLAGS="--target_board=tdm-sim ..." \
+#     DEJAGNU=~/tcomp/toolchain/boards/site.exp
+
+set_board_info target_install {tdm-elf}
+
+load_generic_config "sim"
+load_base_board_description "basic-sim"
+
+if {[info exists env(TDM_TOOLS)]} {
+    set tdm_tools $env(TDM_TOOLS)
+} else {
+    set tdm_tools "$env(HOME)/tdm-tools"
+}
+set_board_info sim "$tdm_tools/bin/tdm-elf-run"
+
+process_multilib_options ""
+
+set tdm_lib "$tdm_tools/tdm-elf/lib"
+set_board_info cflags  "-isystem $tdm_tools/tdm-elf/include"
+# Linker warnings are errors: a program that leaves the stack too
+# little room (ld --stack-room) fails to link instead of failing when
+# it runs.
+set_board_info ldflags "-B$tdm_lib/ -L$tdm_lib -Wl,--fatal-warnings"
+set_board_info ldscript ""
+
+# main gets no arguments; its result is the exit status.
+set_board_info noargs 1
+
+# How much stack tests may use, in octets.
+set_board_info gcc,stack_size 8192
+
+set_board_info gcc,signal_suppress 1
