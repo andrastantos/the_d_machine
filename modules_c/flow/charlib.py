@@ -11,7 +11,7 @@ usage: charlib.py BOARDDIR [only-board ...]
 import os, sys, json, re, math, random, itertools, subprocess
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from boardsim import spice_body, MODELS, WORK
-from rtl_slice import rtl_slice
+from rtl_slice import SLICE_MODEL, SLICE_PAIRS
 
 VCC = 3.3
 VTH, VLO, VHI = 0.5 * VCC, 0.2 * VCC, 0.8 * VCC
@@ -218,31 +218,35 @@ def char_latch(bdir):
     res["caps"] = {p: input_cap(body, st, p, name="lat_cap") for p in ("d0", "en", "s")}
     return res
 
-def char_slice(bdir, slews=(5, 30, 90), loads=(5, 30, 100, 300)):
-    body = spice_body(os.path.join(bdir, "alu_slice", "alu_slice.net.txt"))
-    ins = json.load(open(os.path.join(bdir, "alu_slice", "alu_slice.ports.json")))["inputs"]
-    outs = ["o_out", "c_out", "a_n_out"]
+def char_slice(bdir, board, slews=(5, 30, 90), loads=(5, 30, 100, 300)):
+    """Every sensitizable input -> output arc of an ALU slice board, with patterns from rtl_slice.py.
+    A pattern keeps complementary pin pairs complementary, except the pair of the pin being toggled."""
+    body = spice_body(os.path.join(bdir, board, f"{board}.net.txt"))
+    ports = json.load(open(os.path.join(bdir, board, f"{board}.ports.json")))
+    ins, outs = ports["inputs"], ports["outputs"]
+    model, pairs = SLICE_MODEL[board], SLICE_PAIRS[board]
     rnd = random.Random(1)
     arcs = {}
     for pin in ins:
+        others = [i for i in ins if i != pin]
+        pats = list(itertools.product((0, 1), repeat=len(others)))
+        rnd.shuffle(pats)
+        keep = [(p, q) for p, q in pairs if pin not in (p, q)]
+        cand = []
+        for pt in pats:
+            v = dict(zip(others, pt))
+            if any(v[p] == v[q] for p, q in keep): continue
+            cand.append(v)
+            if len(cand) >= 4000: break
         for out in outs:
             found = {}
-            pats = list(itertools.product((0, 1), repeat=len(ins) - 1))
-            rnd.shuffle(pats)
-            # prefer patterns with complementary inversion controls and enabled add (nand_en=1, nor_en_n=0)
-            def realistic(v):
-                return v["inv_a_in_n"] != v["inv_a_in"] and v["inv_b_in_n"] != v["inv_b_in"]
-            for p in pats:
-                v = dict(zip([i for i in ins if i != pin], p))
-                if pin not in ("inv_a_in", "inv_a_in_n", "inv_b_in", "inv_b_in_n") and not realistic(v): continue
-                v0 = dict(v, **{pin: 0}); v1 = dict(v, **{pin: 1})
-                y0, y1 = rtl_slice(v0)[out], rtl_slice(v1)[out]
+            for v in cand:
+                y0, y1 = model(dict(v, **{pin: 0}))[out], model(dict(v, **{pin: 1}))[out]
                 if y0 != y1:
-                    s = "positive_unate" if y1 > y0 else "negative_unate"
-                    found.setdefault(s, v)
+                    found.setdefault("positive_unate" if y1 > y0 else "negative_unate", v)
                 if len(found) == 2: break
             if not found: continue
-            print(f"slice: {pin} -> {out} {sorted(found)}", flush=True)
+            print(f"{board}: {pin} -> {out} {sorted(found)}", flush=True)
             parts = [table_arc(body, v, pin, out, [o for o in outs if o != out], name="slice", slews=list(slews), loads=list(loads))
                      for v in found.values()]
             a = parts[0]
@@ -251,8 +255,7 @@ def char_slice(bdir, slews=(5, 30, 90), loads=(5, 30, 100, 300)):
                 for k in ("cell_rise", "cell_fall", "rise_transition", "fall_transition"):
                     a[k] = [[max(x, y) for x, y in zip(r1, r2)] for r1, r2 in zip(parts[0][k], parts[1][k])]
             arcs[f"{pin}>{out}"] = a
-    st = {i: 0 for i in ins}
-    caps = {p: input_cap(body, st, p, name="slice_cap") for p in ins}
+    caps = {p: max(input_cap_ls(body, {i: 0 for i in ins}, p), input_cap_ls(body, {i: 1 for i in ins}, p)) for p in ins}
     return {"arcs": arcs, "caps": caps}
 
 def input_cap_ls(body, static, pin, name="capls", slew=15):
@@ -308,10 +311,6 @@ def update_caps(bdir, c):
     c["latch8"]["caps"] = {"d0": max(input_cap_ls(body, st, "d0"), input_cap_ls(body, {**st, "en": 1}, "d0")),
                            "en": max(input_cap_ls(body, st, "en"), input_cap_ls(body, {**st, **{f"d{b}": 1 for b in range(8)}}, "en")),
                            "s": input_cap_ls(body, st, "s")}
-    body = spice_body(f"{bdir}/alu_slice/alu_slice.net.txt")
-    ins = json.load(open(f"{bdir}/alu_slice/alu_slice.ports.json"))["inputs"]
-    c["alu_slice"]["caps_ss"] = c["alu_slice"]["caps"]
-    c["alu_slice"]["caps"] = {p: max(input_cap_ls(body, {i: 0 for i in ins}, p), input_cap_ls(body, {i: 1 for i in ins}, p)) for p in ins}
 
 if __name__ == "__main__":
     bdir = sys.argv[1]
@@ -323,13 +322,14 @@ if __name__ == "__main__":
         "nand2": lambda: char_gate(bdir, "nand2", {"g1_b": 1}, "g1_a", "g1_y", "g1_yn", ["g1_a", "g1_b"]),
         "dec38": lambda: char_dec(bdir),
         "latch8": lambda: char_latch(bdir),
-        "alu_slice": lambda: char_slice(bdir),
+        "alu_slice_e": lambda: char_slice(bdir, "alu_slice_e"),
+        "alu_slice_o": lambda: char_slice(bdir, "alu_slice_o"),
     }
     for k, f in jobs.items():
         if only and k not in only: continue
         char[k] = f()
         json.dump(char, open(fn, "w"), indent=1)
-    if not only:
+    if not only or {"aoi32", "nand2", "dec38", "latch8"} <= set(only):
         update_caps(bdir, char)
         json.dump(char, open(fn, "w"), indent=1)
     print("done")

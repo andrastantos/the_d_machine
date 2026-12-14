@@ -51,7 +51,7 @@ for m in re.finditer(r"module (OneHotDecode\w*) \((.*?)\);(.*?)endmodule", src, 
 m = re.search(r"module AluBitSlice \((.*?)\);", src, re.S)
 ports = re.findall(r"(input|output) logic (\w+)", m.group(1))
 w.append("module AluBitSlice (" + ", ".join(f"{d} {n}" for d, n in ports) + ");")
-w.append("  ALU_SLICE u0 (" + ", ".join(f".{n}({n})" for d, n in ports) + ");")
+w.append("  ALU_SLICE_E u0 (" + ", ".join(f".{n}({n})" for d, n in ports) + ");   // odd bits become ALU_SLICE_O in post.py")
 w += ["endmodule", "", "module RSFlop (input r, input s, output q);", "  RSL u0 (.S(s), .R(r), .Q(q));", "endmodule", ""]
 open(os.path.join(out, "wrappers.v"), "w").write("\n".join(w))
 

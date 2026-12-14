@@ -311,36 +311,65 @@ def latch8(outdir):
     json.dump({"bits": ports, "pins": pins, "enable": "EN", "set": "S"}, open(os.path.join(d, f"{name}.ports.json"), "w"), indent=1)
 
 
-def alu_slice(outdir):
-    """The RTL AluBitSlice, one gate per term (see synth/build/Cpu.sv)."""
-    name = "alu_slice"; d = os.path.join(outdir, name); project_files(d, name)
-    s = Sheet(name, "ALU bit slice (RTL AluBitSlice): o_out = sum/logic/shift result, c_out = carry", paper="A1")
+SLICE_PINS = {
+    "e": (["a_in", "b_in", "c_in", "inv_a_in", "inv_a_in_n", "inv_b_in", "inv_b_in_n", "nand_en", "nor_en_n", "and1_en",
+           "rol_en", "ror_en", "a_prev_n", "a_next_n", "cout_0_n", "cout_1"],
+          ["a_n_out", "o_out", "o_out_n", "c_out_n", "c_out"]),
+    "o": (["a_in", "b_in", "c_in", "c_in_n", "inv_a_in", "inv_a_in_n", "inv_b_in", "inv_b_in_n", "nand_en", "nor_en_n",
+           "and1_en", "rol_en", "ror_en", "a_prev_n", "a_next_n", "cout_0", "cout_1_n"],
+          ["a_n_out", "o_out", "o_out_n", "c_out", "c_out_n"]),
+}
+
+def alu_slice(outdir, variant):
+    """The RTL AluBitSlice, one gate per term (see synth/build/Cpu.sv), in two carry polarities.
+
+    The carry ripples through the fast first stage of each slice's carry gate, so its polarity alternates:
+      e (even bits): carry in true (c_in); fast carry out inverted (c_out_n), slow true copy (c_out).
+      o (odd bits):  carry in inverted (c_in_n) on the carry gate, the previous slice's slow true carry (c_in)
+                     on the sum logic; complemented carry controls (cout_0 = NOT cout_0_n, cout_1_n = NOT cout_1);
+                     fast carry out true (c_out), slow inverted copy (c_out_n).
+    Both bring out o_out_n (the sum gate's second stage)."""
+    name = f"alu_slice_{variant}"; d = os.path.join(outdir, name); project_files(d, name)
+    title = {"e": "ALU bit slice, even bits: carry in true, fast carry out inverted",
+             "o": "ALU bit slice, odd bits: carry in inverted, fast carry out true"}[variant]
+    s = Sheet(name, title, paper="A1")
     G = [  # (x, y, products, Y, YN, title)
         (60, 20, [["a_in"]], None, "a_n_out", "a_n_out = NOT a_in"),
         (60, 75, [["b_in"]], None, "b_n", "b_n = NOT b_in"),
-        (60, 130, [["inv_a_in", "a_n_out"], ["inv_a_in_n", "a_in"]], "a", "a_n", "a = a_in XOR inv_a_in"),
-        (60, 215, [["inv_b_in", "b_n"], ["inv_b_in_n", "b_in"]], "b", "b_n2", "b = b_in XOR inv_b_in"),
+        (60, 130, [["inv_a_in", "a_n_out"], ["inv_a_in_n", "a_in"]], "a", "a_n", "a = a_in XOR inv_a_in, a_n = NOT a"),
+        (60, 215, [["inv_b_in", "b_n"], ["inv_b_in_n", "b_in"]], "b", "b_n2", "b = b_in XOR inv_b_in, b_n2 = NOT b"),
         (210, 20, [["a", "b", "c_in", "nand_en"]], None, "onand", "onand = NOT (a b c_in nand_en)"),
         (210, 75, [["a"], ["b"], ["c_in"], ["nor_en_n"]], None, "onor", "onor = NOT (a + b + c_in + nor_en_n)"),
         (390, 20, [["onor"], ["a", "b", "onand", "and1_en"], ["a", "c_in", "onand"], ["b", "c_in", "onand"],
-                   ["rol_en", "a_prev_n"], ["ror_en", "a_next_n"]], None, "o_out",
+                   ["rol_en", "a_prev_n"], ["ror_en", "a_next_n"]], "o_out_n", "o_out",
          "o_out = NOT (onor + a b onand and1_en + a c_in onand + b c_in onand + rol_en a_prev_n + ror_en a_next_n)"),
-        (570, 20, [["a", "b", "cout_0_n"], ["a", "c_in", "cout_0_n"], ["b", "c_in", "cout_0_n"], ["cout_1"]], "c_out", None,
-         "c_out = cout_0_n (a b + a c_in + b c_in) + cout_1"),
     ]
-    for x, y, prods, yo, yno, title in G:
-        s.gate(x, y, prods, yo, yno, title=title)
-    signals = ["a_in", "b_in", "c_in", "inv_a_in", "inv_a_in_n", "inv_b_in", "inv_b_in_n", "nand_en", "nor_en_n", "and1_en",
-               "rol_en", "ror_en", "a_prev_n", "a_next_n", "cout_0_n", "cout_1", "a_n_out", "o_out", "c_out"]
-    pins = s.connector(25, 260, signals)
+    if variant == "e":
+        G.append((570, 20, [["a", "b", "cout_0_n"], ["a", "c_in", "cout_0_n"], ["b", "c_in", "cout_0_n"], ["cout_1"]],
+                  "c_out", "c_out_n", "c_out = cout_0_n (a b + a c_in + b c_in) + cout_1;  c_out_n (fast) = NOT c_out"))
+    else:
+        G.append((570, 20, [["cout_1_n", "cout_0"], ["cout_1_n", "a_n", "b_n2"], ["cout_1_n", "a_n", "c_in_n"],
+                            ["cout_1_n", "b_n2", "c_in_n"]],
+                  "c_out_n", "c_out", "c_out (fast) = NOT (cout_1_n (cout_0 + a_n b_n2 + a_n c_in_n + b_n2 c_in_n))"
+                  " = cout_0_n maj(a, b, c) + cout_1"))
+    for x, y, prods, yo, yno, ttl in G:
+        s.gate(x, y, prods, yo, yno, title=ttl)
+    ins, outs = SLICE_PINS[variant]
+    pins = s.connector(25, 260, ins + outs)
     s.text("Built from the RTL module AluBitSlice (synth/build/Cpu.sv), one gate per term.\n"
-           "This replaces modules/alu/bit_logic, which implements a different function.\n"
-           "Edge connector: GND on A10/A11, VCC on B10/B11, signals from B12 upward.", 210, 230)
+           "Even and odd bits alternate so the carry always leaves through the fast (first-stage) output of the carry gate.\n"
+           + ("Odd variant: c_in_n = fast inverted carry from the even bit below, c_in = its slow true carry (sum logic only).\n"
+              if variant == "o" else "Even variant: c_in = fast true carry from the odd bit below (or the ALU carry in).\n")
+           + "Edge connector: GND on A10/A11, VCC on B10/B11, signals from B12 upward.", 210, 230)
     s.write(os.path.join(d, f"{name}.kicad_sch"))
-    json.dump({"pins": pins, "inputs": signals[:16], "outputs": signals[16:]}, open(os.path.join(d, f"{name}.ports.json"), "w"), indent=1)
+    json.dump({"pins": pins, "inputs": ins, "outputs": outs}, open(os.path.join(d, f"{name}.ports.json"), "w"), indent=1)
 
+
+BOARDS = {"aoi32": aoi32, "nand2": nand2, "latch8": latch8,
+          "alu_slice_e": lambda o: alu_slice(o, "e"), "alu_slice_o": lambda o: alu_slice(o, "o")}
 
 if __name__ == "__main__":
     out = sys.argv[1]
-    aoi32(out); nand2(out); latch8(out); alu_slice(out)
+    for b in (sys.argv[2:] or BOARDS):      # gen_boards.py OUTDIR [board ...]
+        BOARDS[b](out)
     print("done")

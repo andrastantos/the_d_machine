@@ -4,6 +4,10 @@ Two-pass OpenSTA run on the option-C netlist.
 
 usage: sta_run.py LIB WORKDIR [PERIOD_NS]
   WORKDIR has cpu_c.v, cpu_c_probe.v, en_probes.json (post.py).
+  CLOCK_GEN (default LIB's folder/clock_gen.json, from clockgen.py) describes the clock generator; CLK_PHASE
+  (default sys_clk1) names the output that drives clk. The generator sets the period (unless PERIOD_NS is
+  given), the high time and the rise/fall slews on clk, all at the load the clk net puts on it. Without the
+  file, clk is an ideal 50 % clock with zero slew.
 
 Pass 1: clock clk on the clk port (propagated). The phase latches (EN on clk or ~clk) launch; report the
         arrival of the falling edge of every latch enable net (probe ports) = when that latch closes.
@@ -15,7 +19,9 @@ import sys, os, re, json, subprocess
 
 STA = "/opt/asic_tools/opensta/bin/sta"
 lib, wd = sys.argv[1], sys.argv[2]
-P = float(sys.argv[3]) if len(sys.argv) > 3 else 1000.0
+cg_file = os.environ.get("CLOCK_GEN", os.path.join(os.path.dirname(os.path.abspath(lib)), "clock_gen.json"))
+cg = json.load(open(cg_file)) if os.path.exists(cg_file) else None
+P = float(sys.argv[3]) if len(sys.argv) > 3 else (cg["period"] if cg else 1000.0)
 
 def run(tcl, name):
     fn = os.path.join(wd, name + ".tcl")
@@ -24,10 +30,33 @@ def run(tcl, name):
     open(os.path.join(wd, name + ".log"), "w").write(r.stdout + r.stderr)
     return r.stdout + r.stderr
 
+def interp(xs, ys, x):
+    if x <= xs[0]: return ys[0] + (ys[1] - ys[0]) * (x - xs[0]) / (xs[1] - xs[0])
+    for k in range(1, len(xs)):
+        if x <= xs[k] or k == len(xs) - 1:
+            return ys[k - 1] + (ys[k] - ys[k - 1]) * (x - xs[k - 1]) / (xs[k] - xs[k - 1])
+
 probes = json.load(open(os.path.join(wd, "en_probes.json")))      # port name -> bit id
+# ---------------- clock source ----------------
+clk_sdc = [f"create_clock -name clk -period {P} [get_ports clk]"]
+src = {"phase": "ideal", "load_pf": 0.0, "period": P, "high": P / 2, "rise_slew": 0.0, "fall_slew": 0.0}
+if cg:
+    out = run(f"read_liberty {lib}\nread_verilog {wd}/cpu_c.v\nlink_design Cpu\nreport_net -digits 2 clk", "clknet")
+    load = float(re.search(r"Total capacitance:\s*([\d.]+)", out).group(1))
+    ph = os.environ.get("CLK_PHASE", "sys_clk1")
+    d = {k: interp(cg["loads_pf"], v, load) for k, v in cg["phases"][ph].items()}
+    high = (d["fall"] - d["rise"]) * P / cg["period"]          # scales with the crystal if PERIOD_NS is given
+    clk_sdc = [f"create_clock -name clk -period {P} -waveform {{0 {high:.2f}}} [get_ports clk]",
+               f"set_input_transition -rise {d['rise_slew']:.2f} [get_ports clk]",
+               f"set_input_transition -fall {d['fall_slew']:.2f} [get_ports clk]"]
+    print(f"clk = {ph} of {cg['source']} into {load:.1f} pF: period {P:.1f} ns, high {high:.1f} ns, "
+          f"slew rise {d['rise_slew']:.1f} fall {d['fall_slew']:.1f} ns")
+    src = {"phase": ph, "load_pf": load, "period": P, "high": high, "rise_slew": d["rise_slew"],
+           "fall_slew": d["fall_slew"]}
+json.dump(src, open(os.path.join(wd, "clk_source.json"), "w"), indent=1)
 # ---------------- pass 1 ----------------
-t = [f"read_liberty {lib}", f"read_verilog {wd}/cpu_c_probe.v", "link_design Cpu",
-     f"create_clock -name clk -period {P} [get_ports clk]", "set_propagated_clock [all_clocks]",
+t = [f"read_liberty {lib}", f"read_verilog {wd}/cpu_c_probe.v", "link_design Cpu"] + clk_sdc + [
+     "set_propagated_clock [all_clocks]",
      "set_input_delay 0 -clock clk [delete_from_list [all_inputs] [get_ports clk]]",
      "set_output_delay 0 -clock clk [all_outputs]",
      "set_false_path -from [get_ports {rst interrupts*}]"]

@@ -1,0 +1,52 @@
+{
+ "pins": {
+  "a_in": "B12",
+  "b_in": "B13",
+  "c_in": "B14",
+  "inv_a_in": "B15",
+  "inv_a_in_n": "B16",
+  "inv_b_in": "B17",
+  "inv_b_in_n": "B18",
+  "nand_en": "B19",
+  "nor_en_n": "B20",
+  "and1_en": "B21",
+  "rol_en": "B22",
+  "ror_en": "B23",
+  "a_prev_n": "B24",
+  "a_next_n": "B25",
+  "cout_0_n": "B26",
+  "cout_1": "B27",
+  "a_n_out": "B28",
+  "o_out": "B29",
+  "o_out_n": "B30",
+  "c_out_n": "B31",
+  "c_out": "B32",
+  "GND": "A10,A11",
+  "VCC": "B10,B11"
+ },
+ "inputs": [
+  "a_in",
+  "b_in",
+  "c_in",
+  "inv_a_in",
+  "inv_a_in_n",
+  "inv_b_in",
+  "inv_b_in_n",
+  "nand_en",
+  "nor_en_n",
+  "and1_en",
+  "rol_en",
+  "ror_en",
+  "a_prev_n",
+  "a_next_n",
+  "cout_0_n",
+  "cout_1"
+ ],
+ "outputs": [
+  "a_n_out",
+  "o_out",
+  "o_out_n",
+  "c_out_n",
+  "c_out"
+ ]
+}

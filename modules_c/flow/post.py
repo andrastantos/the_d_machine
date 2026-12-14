@@ -1,8 +1,11 @@
 #!/usr/bin/python3
 """
 Post-process the Yosys mapping (mapped.json) for the option-C boards:
-  * fold inverters: an INV whose input comes from a gate (or a latch) becomes that gate's other output
-    (a complementary view of the same physical gate) or the latch's QN;
+  * ALU carry chain: every second slice (counted along the chain) becomes ALU_SLICE_O; the fast inverted
+    carry c_out_n of each even slice feeds the odd slice's c_in_n (its sum logic keeps the slow true c_in), and
+    the odd slice's carry controls are complemented (inverters, folded below where the driver allows);
+  * fold inverters: an INV whose input comes from a gate becomes that gate's other output (a complementary
+    view of the same physical gate); on a latch or ALU slice it becomes the complementary output pin;
   * group complementary views with the same inputs into one physical gate;
   * count boards; write the STA netlist (and a variant with probe ports on the latch enables).
 
@@ -16,8 +19,11 @@ COMP = {"AO222": "AOI222", "AO221": "AOI221", "AO211": "AOI211", "AO22": "AOI22"
 COMP.update({v: k for k, v in list(COMP.items())})
 AOI_BOARD = {"AO222", "AOI222", "AO221", "AOI221", "AO211", "AOI211", "AO22", "AOI22", "AO21", "AOI21", "OR3", "NOR3", "OR2", "NOR2"}
 NAND_BOARD = {"AND2", "NAND2", "BUF", "INV"}
-OUTPINS = {"LATCH": ("Q", "QN"), "RSL": ("Q",), "DEC38": tuple(f"O{k}" for k in range(8)),
-           "ALU_SLICE": ("o_out", "c_out", "a_n_out")}
+# cells with complementary output pins
+DUAL = {"LATCH": {"Q": "QN", "QN": "Q"},
+        "ALU_SLICE_E": {"o_out": "o_out_n", "o_out_n": "o_out", "c_out": "c_out_n", "c_out_n": "c_out"},
+        "ALU_SLICE_O": {"o_out": "o_out_n", "o_out_n": "o_out", "c_out": "c_out_n", "c_out_n": "c_out"}}
+SLICE_OUT = ["a_n_out", "o_out", "o_out_n", "c_out", "c_out_n"]
 
 def outpins(c):
     return [p for p, d in c["port_directions"].items() if d == "output"]
@@ -65,6 +71,38 @@ def main(fn, out):
         carry_name(y, a)
         rename_bit(y, a)
         stats["buffers removed"] += 1
+    # ---------------- ALU carry chain: alternate slice polarity ----------------
+    nextbit = [max([b for c in cells.values() for v in c["connections"].values() for b in v if isinstance(b, int)]
+                   + [b for pv in m["ports"].values() for b in pv["bits"] if isinstance(b, int)]) + 1]
+    def newbit():
+        nextbit[0] += 1; return nextbit[0]
+    slices = {n: c for n, c in cells.items() if c["type"] == "ALU_SLICE_E"}
+    by_cin = {c["connections"]["c_in"][0]: n for n, c in slices.items()}
+    cout = {c["connections"]["c_out"][0]: n for n, c in slices.items()}
+    heads = [n for n, c in slices.items() if c["connections"]["c_in"][0] not in cout]
+    chains = []
+    for h in heads:
+        ch = [h]
+        while cells[ch[-1]]["connections"]["c_out"][0] in by_cin:
+            ch.append(by_cin[cells[ch[-1]]["connections"]["c_out"][0]])
+        chains.append(ch)
+    for ch in chains:
+        for k in range(1, len(ch), 2):
+            ev, od = cells[ch[k - 1]], cells[ch[k]]
+            x = newbit()
+            ev["connections"]["c_out_n"] = [x]; ev["port_directions"]["c_out_n"] = "output"
+            od["type"] = "ALU_SLICE_O"
+            od["connections"]["c_in_n"] = [x]; od["port_directions"]["c_in_n"] = "input"
+            for old, new in (("cout_0_n", "cout_0"), ("cout_1", "cout_1_n")):
+                b = od["connections"].pop(old)[0]; del od["port_directions"][old]
+                if isinstance(b, str):
+                    nb = {"0": "1", "1": "0"}.get(b, b)
+                else:
+                    nb = newbit()
+                    cells[f"{ch[k]}_{new}_inv"] = {"type": "INV", "port_directions": {"A": "input", "Y": "output"},
+                                                   "connections": {"A": [b], "Y": [nb]}}
+                od["connections"][new] = [nb]; od["port_directions"][new] = "input"
+            stats["odd ALU slices"] += 1
     group = {}          # cell -> physical gate id
     gid = [0]
     def new_group(*names):
@@ -103,8 +141,8 @@ def main(fn, out):
                     sig[(ct, inputs_key(nc))] = name
                     stats["inv turned into the driver's other output"] += 1
                 changed = True; break
-            if dc["type"] == "LATCH" and dp in ("Q", "QN"):
-                other = "QN" if dp == "Q" else "Q"
+            if dp in DUAL.get(dc["type"], {}):
+                other = DUAL[dc["type"]][dp]
                 ob = dc["connections"].get(other)
                 if ob and ob[0] not in ("x", "z"):
                     carry_name(y, ob[0])
@@ -112,7 +150,7 @@ def main(fn, out):
                 else:
                     dc["connections"][other] = [y]; dc["port_directions"][other] = "output"
                 del cells[n]
-                stats["inv folded into a latch's other output"] += 1
+                stats[f"inv folded into a {dc['type']} complementary output"] += 1
                 changed = True; break
     drv = drivers()
     inv_src = Counter()
@@ -148,7 +186,8 @@ def main(fn, out):
         "nand2 (10 gates)": math.ceil(n_nand / 10),
         "latch8": sum(math.ceil(v / 8) for v in latch_groups.values()),
         "dec38": types["DEC38"],
-        "alu_slice": types["ALU_SLICE"],
+        "alu_slice_e": types["ALU_SLICE_E"],
+        "alu_slice_o": types["ALU_SLICE_O"],
     }
     rep = []
     rep.append("cell views after folding: " + ", ".join(f"{k} {v}" for k, v in sorted(types.items())))
