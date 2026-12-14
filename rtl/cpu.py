@@ -594,6 +594,9 @@ class Sequencer(Module):
     # The complement of clk, from a separate output of the clock generator: it falls shortly *before* clk rises and
     # rises shortly after clk falls (non-overlapping). See the note on latch enables in body().
     clk_n = Input(logic)
+    # Rises about 70 ns after clk and falls about 70 ns after clk_n rises (another output of the clock generator).
+    # Only the address latch uses it, see l_bus_a_ld.
+    clk_2 = Input(logic)
     rst = RstPort()
 
     interrupt = Input(logic)
@@ -670,6 +673,7 @@ class Sequencer(Module):
     def body(self):
         # Latch enables
         # ==============
+        # (l_bus_a is the exception, see there.)
         # The phase register changes when clk rises. Every latch enable that is decoded from the phase (or from anything
         # that changes with it) is ANDed with clk_n, so a latch is only open in the second half of its phase and every
         # latch closes at the same, well-defined edge: when clk_n falls, just before clk rises and the phase changes.
@@ -807,14 +811,17 @@ class Sequencer(Module):
             phase5, 0,
         )
 
-        self.l_bus_a_ld <<= (SelectOne(
+        # The address latch passes the address through to the memory, so it must open early in phases 0 and 2, not only
+        # when clk_n rises. clk_2 | clk_n is high from about 70 ns after clk rises until clk_n falls: the latch opens
+        # early and still closes with the others, before the phase changes.
+        self.l_bus_a_ld <<= and_gate(SelectOne(
             phase0, 1,
             phase1, 0,
             phase2, 1,
             phase3, 0,
             phase4, 0,
             phase5, 0,
-        ))
+        ), or_gate(self.clk_n, self.clk_2))
 
         self.l_bus_d_ld <<= gated(SelectOne(
             phase0, 1,
@@ -1185,6 +1192,7 @@ class Cpu(Module):
     # Non-overlapping complement of clk (a second output of the clock generator, not an inverted clk): it must fall
     # before clk rises. All latch enables are gated by it, see Sequencer.
     clk_n = Input(logic)
+    clk_2 = Input(logic) # a third generator output, see Sequencer.l_bus_a_ld
     rst = RstPort()
 
     interrupts = Input(Unsigned(7))
@@ -1204,6 +1212,7 @@ class Cpu(Module):
         mmu = Mmu()
         int_ctrl = IntCtrl()
         sequencer.clk_n <<= self.clk_n
+        sequencer.clk_2 <<= self.clk_2
         mmu.clk_n <<= self.clk_n
         int_ctrl.clk_n <<= self.clk_n
 

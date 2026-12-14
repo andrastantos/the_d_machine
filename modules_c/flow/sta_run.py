@@ -5,7 +5,7 @@ Two-pass OpenSTA run on the option-C netlist.
 usage: sta_run.py LIB WORKDIR [PERIOD_NS]
   WORKDIR has cpu_c.v, cpu_c_probe.v, en_probes.json (post.py).
   CLOCK_GEN (default LIB's folder/clock_gen.json, from clockgen.py) describes the clock generator; CLK_PHASE
-  (default sys_clk1) names the output that drives clk, CLK_N_PHASE (default sys_clk5) the one that drives clk_n. The generator sets the period (unless PERIOD_NS is
+  (default sys_clk1) names the output that drives clk, CLK_N_PHASE (default sys_clk5) the one that drives clk_n, CLK_2_PHASE (default sys_clk2) clk_2. The generator sets the period (unless PERIOD_NS is
   given), the high time and the rise/fall slews on clk, all at the load the clk net puts on it. Without the
   file, clk is an ideal 50 % clock with zero slew.
 
@@ -45,6 +45,8 @@ has_clk_n = re.search(r"^\s*input\s+clk_n\s*;", netv, re.M) is not None
 clocks = {"clk": os.environ.get("CLK_PHASE", "sys_clk1")}
 if has_clk_n:
     clocks["clk_n"] = os.environ.get("CLK_N_PHASE", "sys_clk5")
+if re.search(r"^\s*input\s+clk_2\s*;", netv, re.M):
+    clocks["clk_2"] = os.environ.get("CLK_2_PHASE", "sys_clk2")
 clk_sdc, src = [], {}
 loads = {}
 if cg:
@@ -63,7 +65,8 @@ for c, ph in clocks.items():
         rs, fs = d["rise_slew"], d["fall_slew"]
     else:
         ph = "ideal"
-        r, f, rs, fs = (0.0, P / 2, 0.0, 0.0) if c == "clk" else (P / 2, P, 0.0, 0.0)
+        r, f = {"clk": (0.0, P / 2), "clk_n": (P / 2, P), "clk_2": (P / 8, P * 5 / 8)}[c]
+        rs = fs = 0.0
     assert f < P + 1e-6, f"{c}: falling edge {f:.1f} past the period; rotate the waveform"
     clk_sdc += [f"create_clock -name {c} -period {P} -waveform {{{r:.2f} {f:.2f}}} [get_ports {c}]",
                 f"set_input_transition -rise {rs:.2f} [get_ports {c}]",
