@@ -591,6 +591,9 @@ class DataPath(Module):
 ### TODO: there's a huge issue here!!! Any latch load signal with glitches is highly problematic!!!!
 class Sequencer(Module):
     clk = ClkPort()
+    # The complement of clk, from a separate output of the clock generator: it falls shortly *before* clk rises and
+    # rises shortly after clk falls (non-overlapping). See the note on latch enables in body().
+    clk_n = Input(logic)
     rst = RstPort()
 
     interrupt = Input(logic)
@@ -665,6 +668,17 @@ class Sequencer(Module):
     user_mode = Input(logic)
 
     def body(self):
+        # Latch enables
+        # ==============
+        # The phase register changes when clk rises. Every latch enable that is decoded from the phase (or from anything
+        # that changes with it) is ANDed with clk_n, so a latch is only open in the second half of its phase and every
+        # latch closes at the same, well-defined edge: when clk_n falls, just before clk rises and the phase changes.
+        # Without this, a latch would close whenever its decoded enable happened to fall, which can be well after the
+        # next phase has started changing its input. In the first half of a phase, while clk_n is low, the phase decode
+        # settles, so the enables open glitch-free when clk_n rises.
+        def gated(enable):
+            return and_gate(enable, self.clk_n)
+
         # State
         update_reg = Wire(logic)
         update_mem = Wire(logic)
@@ -711,7 +725,7 @@ class Sequencer(Module):
         l_phase = HighLatch()
         l_phase_next = HighLatch()
         l_phase.latch_port <<= self.clk
-        l_phase_next.latch_port <<= ~self.clk
+        l_phase_next.latch_port <<= self.clk_n
         l_phase.input_port <<= l_phase_next.output_port
         l_phase.reset_value_port <<= 1
         l_phase_next.reset_value_port <<= 2
@@ -767,7 +781,7 @@ class Sequencer(Module):
             phase4, 0,
             phase5, 0,
         )
-        l_int_cycle.latch_port <<= phase0 # Captured at the fetch, held for the whole instruction
+        l_int_cycle.latch_port <<= gated(phase0) # Captured at the fetch, held for the whole instruction
 
         not_serve_interrupt = not_gate(self.serve_interrupt)
 
@@ -793,23 +807,23 @@ class Sequencer(Module):
             phase5, 0,
         )
 
-        self.l_bus_a_ld <<= SelectOne(
+        self.l_bus_a_ld <<= (SelectOne(
             phase0, 1,
             phase1, 0,
             phase2, 1,
             phase3, 0,
             phase4, 0,
             phase5, 0,
-        )
+        ))
 
-        self.l_bus_d_ld <<= SelectOne(
+        self.l_bus_d_ld <<= gated(SelectOne(
             phase0, 1,
             phase1, 0,
             phase2, 1,
             phase3, 0, # SWAP cycle: in here we put l_bus_d into l_alu_result
             phase4, inst_is_INST_SWAP | update_mem,
             phase5, 0,
-        )
+        ))
 
         self.l_bus_d_load_bus_d <<= SelectOne(
             phase0, 1, # Instruction fetch, capture it for write-back
@@ -828,20 +842,20 @@ class Sequencer(Module):
             phase5, 0  # Capture ALU result for result write-back
         )
 
-        self.l_alu_result_ld <<= SelectOne(
+        self.l_alu_result_ld <<= gated(SelectOne(
             phase0, 1,
             phase1, 0,
             phase2, 0,
             phase3, 1, # Capture result in l_alu_result for SWAP instructions
             phase4, inst_is_not_INST_SWAP, # Capture result in l_alu_result in non-SWAP instructions only
             phase5, 0,
-        )
+        ))
 
-        self.l_inst_ld <<= phase0
+        self.l_inst_ld <<= gated(phase0)
         # The ALU computes the next bus address one phase before it's used: the next PC in phase 5 and the operand in phase 1
-        self.fetch_precheck <<= phase5
-        self.operand_precheck <<= phase1
-        self.l_interrupt_ld <<= phase5
+        self.fetch_precheck <<= gated(phase5)
+        self.operand_precheck <<= gated(phase1)
+        self.l_interrupt_ld <<= gated(phase5)
 
         opa_decoder = OneHotDecode()
         opa_decoder.input_port <<= self.inst_field_opa
@@ -852,14 +866,14 @@ class Sequencer(Module):
 
         is_branch = update_reg & opa_is_pc
         l_was_branch.input_port <<= is_branch
-        l_was_branch.latch_port <<= phase5
+        l_was_branch.latch_port <<= gated(phase5)
 
-        self.l_pc_ld <<= or_gate(phase1, and_gate(phase5, is_branch))
+        self.l_pc_ld <<= gated(or_gate(phase1, and_gate(phase5, is_branch)))
 
         ld_target = and_gate(phase5, update_reg)
-        self.l_sp_ld <<= ld_target & opa_is_sp
-        self.l_r0_ld <<= ld_target & opa_is_r0
-        self.l_r1_ld <<= ld_target & opa_is_r1
+        self.l_sp_ld <<= gated(ld_target & opa_is_sp)
+        self.l_r0_ld <<= gated(ld_target & opa_is_r0)
+        self.l_r1_ld <<= gated(ld_target & opa_is_r1)
 
         # Let's figure out what the ALU should do and on what for each cycle
         self.alu_cmd_nor   <<= and_gate(phase4, inst_is_INST_AND)
@@ -992,7 +1006,7 @@ class Sequencer(Module):
         )
         condition_match = raw_condition_match ^ ~self.inst_field_d
 
-        l_skip.latch_port <<= or_gate(phase1, phase4) # clear in phase 1, set, if needed in phase4
+        l_skip.latch_port <<= gated(or_gate(phase1, phase4)) # clear in phase 1, set, if needed in phase4
         l_skip.input_port <<= phase4 & inst_is_predicate & condition_match & ~self.exception # A cancelled predicate must not skip either
 
         # Interrupt enable/disable can happen in phase 0 for external interrupts or in phase 5 for ISWAP.
@@ -1001,9 +1015,12 @@ class Sequencer(Module):
 
         l_intdis_prev.input_port <<= l_intdis.output_port
         handling_interrupt = and_gate(self.serve_interrupt, phase2)
-        l_intdis.latch_port <<= or_gate(phase5, handling_interrupt)
+        l_intdis.latch_port <<= gated(or_gate(phase5, handling_interrupt))
         l_intdis.reset_value_port <<= 1
-        l_intdis_prev.latch_port <<= or_gate(phase1, handling_interrupt)
+        # Interrupts are disabled out of reset. Without its own reset value this latch only picked up l_intdis' 1 if its
+        # enable happened to be open at the instant rst was released.
+        l_intdis_prev.reset_value_port <<= 1
+        l_intdis_prev.latch_port <<= gated(or_gate(phase1, handling_interrupt))
         # The interrupt instruction is an SWAPI, but its INTDIS flip must be suppressed: handling_interrupt already set
         # INTDIS in phase 2, and flipping it in phase 5 would start the handler with interrupts enabled (and in user mode).
         int_dis_next <<= (l_intdis_prev.output_port ^ inst_is_INST_SWAP & inst_field_d_n & ~self.user_mode & ~l_int_cycle.output_port) | self.rst | handling_interrupt
@@ -1017,6 +1034,7 @@ class Sequencer(Module):
 
 class Mmu(Module):
     clk = ClkPort()
+    clk_n = Input(logic) # see Sequencer
     rst = RstPort()
 
     logical_addr = Input(DataType)
@@ -1048,13 +1066,13 @@ class Mmu(Module):
 
     def body(self):
         l_mmu_ctrl = HighLatch()
-        l_mmu_ctrl.latch_port <<= self.bus_wr
+        l_mmu_ctrl.latch_port <<= and_gate(self.bus_wr, self.clk_n) # closes before the phase changes, see Sequencer
         l_mmu_ctrl.input_port <<= self.bus_d[15:1]
 
         mmu_offset = l_mmu_ctrl.output_port[14:8]
         mmu_limit = l_mmu_ctrl.output_port[7:1]
         mmu_user_mode = l_mmu_ctrl.output_port[0]
-        mmu_clear_av = self.bus_d[0] & self.bus_wr & ~self.clk # Including clock as a safey measure against data bus glitches. Not sure it's needed
+        mmu_clear_av = self.bus_d[0] & self.bus_wr & self.clk_n # Including clock as a safey measure against data bus glitches. Not sure it's needed
 
         # We MUST disable the MMU once we're not in user mode. The CPU sequencer relies on us removing the exception input once we're in the handler.
         mmu_active = and_gate(mmu_user_mode, self.int_en)
@@ -1072,7 +1090,7 @@ class Mmu(Module):
         # The limit check is done one phase early, in phase 5 (next PC) and phase 1 (operand address), and latched. This way it's
         # stable by the time the bus cycle starts in phase 0 or 2, and the sequencer can leave the read strobe off from the start:
         # a read of core memory that's started and cut short would destroy the word without writing it back. Phase 5 and 0, as
-        # well as phase 1 and 2 compute the same address, so it doesn't matter if the latches close a little late.
+        # well as phase 1 and 2 compute the same address. The enables are gated by clk_n in the sequencer.
         # Fetch and operand checks are kept separately: phase 1 (where the operand is checked) also writes back the instruction,
         # which must only be blocked by an AV in the fetch itself.
         l_block_fetch = HighLatch()
@@ -1108,6 +1126,7 @@ class Mmu(Module):
 
 class IntCtrl(Module):
     clk = ClkPort()
+    clk_n = Input(logic) # see Sequencer
     rst = RstPort()
 
     interrupts = Input(Unsigned(8))
@@ -1130,7 +1149,7 @@ class IntCtrl(Module):
             sticky_bit = RSFlop()
             sticky_bits.append(sticky_bit)
             sticky_bit.s <<= interrupt
-            sticky_bit.r <<= and_gate(self.bus_wr, self.bus_d_in[idx], ~self.clk) # Including clock as a safey measure against data bus glitches. Not sure it's needed
+            sticky_bit.r <<= and_gate(self.bus_wr, self.bus_d_in[idx], self.clk_n) # Including clock as a safey measure against data bus glitches. Not sure it's needed
             int_stat[idx] <<= sticky_bit.q
 
         del interrupt
@@ -1157,12 +1176,15 @@ class IntCtrl(Module):
         l_interrupt.input_port <<= common_interrupt
         self.int_out <<= l_interrupt.output_port
 
-        l_int_en.latch_port <<= self.bus_wr
+        l_int_en.latch_port <<= and_gate(self.bus_wr, self.clk_n) # closes before the phase changes, see Sequencer
 
 
 
 class Cpu(Module):
     clk = ClkPort()
+    # Non-overlapping complement of clk (a second output of the clock generator, not an inverted clk): it must fall
+    # before clk rises. All latch enables are gated by it, see Sequencer.
+    clk_n = Input(logic)
     rst = RstPort()
 
     interrupts = Input(Unsigned(7))
@@ -1181,6 +1203,9 @@ class Cpu(Module):
         sequencer = Sequencer()
         mmu = Mmu()
         int_ctrl = IntCtrl()
+        sequencer.clk_n <<= self.clk_n
+        mmu.clk_n <<= self.clk_n
+        int_ctrl.clk_n <<= self.clk_n
 
         io_decoder = OneHotDecode()
         io_decoder.input_port <<= data_path.bus_a[2:0]

@@ -23,9 +23,11 @@ class TB(Module):
     bus_rd = Output(logic)
     rst = RstPort(logic)
     interrupt = Output(logic)
+    clk_n = Output(logic)   # non-overlapping complement of clk, as the clock generator makes it
 
     def body(self):
         dut = Cpu()
+        dut.clk_n <<= self.clk_n
         self.bus_wr <<= dut.bus_wr
         self.bus_rd <<= dut.bus_rd
         self.bus_a <<= dut.bus_a
@@ -44,13 +46,19 @@ class TB(Module):
         data = open(sys.argv[1], "rb").read()
         self.mem.load(0, [data[i] | data[i+1] << 8 for i in range(0, len(data), 2)])
         def clk():
-            yield 5
-            self.clk <<= ~self.clk & self.clk
-            yield 5
-            self.clk <<= ~self.clk
+            # clk low for 6, high for 4; clk_n high for 4 in the middle of clk's low half
+            yield 4
+            self.clk <<= 0
+            yield 1
+            self.clk_n <<= 1
+            yield 4
+            self.clk_n <<= 0
+            yield 1
+            self.clk <<= 1
             yield 0
         self.interrupt <<= 0
         self.clk <<= 0
+        self.clk_n <<= 0
         self.rst <<= 1
         for i in range(15): yield from clk()
         self.rst <<= 0

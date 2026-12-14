@@ -24,6 +24,7 @@ class Memory(GenericModule):
 
     def construct(self, size: int, base_addr: int = 0):
         self.mem = {}
+        self.rd_hold = None # (address, word) of the read in progress: a real memory holds the word it read in its data register
         self.size = size
         self.base_addr = base_addr
 
@@ -45,7 +46,11 @@ class Memory(GenericModule):
                 if addr == termination_port & 0xffff:
                     self.bus_d_rd <<= 0x8000
                     continue
-                data = self.mem.get(addr, None)
+                if self.rd_hold is not None and self.rd_hold[0] == addr:
+                    data = self.rd_hold[1] # the read already destroyed the word: keep driving what was read
+                else:
+                    data = self.mem.get(addr, None)
+                    self.rd_hold = (addr, data)
                 if data is not None:
                     print(f"{now}: Reading MEM[0x{addr:04x}] -> 0x{data:04x}")
                 else:
@@ -54,10 +59,11 @@ class Memory(GenericModule):
                 # Read is destructive, make sure we set the data to all 0-s
                 if (self.clk == 0):
                     if self.inst_load:
-                        print(f"{now}: FETCHING INSTRUCTION: '{disasm_inst(self.mem[addr])}'")
+                        print(f"{now}: FETCHING INSTRUCTION: '{disasm_inst(data)}'")
                     print(f"{now}: Resetting MEM[0x{addr:04x}] -> 0")
                     self.mem[addr] = 0
             elif (self.bus_wr & (self.clk == 0)):
+                self.rd_hold = None
                 assert self.bus_rd.sim_value == 0
                 if self.bus_a.sim_value is None:
                     print(f"{now}: Writing to NONE - ignored for now")
@@ -82,6 +88,7 @@ class Memory(GenericModule):
                 assert self.mem[addr] == 0
                 self.mem[addr] = data
             else:
+                self.rd_hold = None
                 self.bus_d_rd <<= None
     def set(self, addr, data):
         self.mem[addr] = data & 0xffff if data is not None else None
@@ -347,9 +354,11 @@ class TB(Module):
     bus_rd = Output(logic)
     rst = RstPort(logic)
     interrupt = Output(logic)
+    clk_n = Output(logic)   # non-overlapping complement of clk, as the clock generator makes it
 
     def body(self):
         dut = Cpu()
+        dut.clk_n <<= self.clk_n
         self.bus_wr <<= dut.bus_wr
         self.bus_rd <<= dut.bus_rd
         self.bus_a <<= dut.bus_a
@@ -386,15 +395,21 @@ class TB(Module):
             global termination_code
             if termination_code is not None:
                 yield 0
-            yield 5
-            self.clk <<= ~self.clk & self.clk
-            yield 5
-            self.clk <<= ~self.clk
+            # clk low for 6, high for 4; clk_n high for 4 in the middle of clk's low half
+            yield 4
+            self.clk <<= 0
+            yield 1
+            self.clk_n <<= 1
+            yield 4
+            self.clk_n <<= 0
+            yield 1
+            self.clk <<= 1
             yield 0
 
         global termination_code
         self.interrupt <<= 0
         self.clk <<= 0
+        self.clk_n <<= 0
         self.rst <<= 1
         for i in range(15): yield from clk()
         self.rst <<= 0

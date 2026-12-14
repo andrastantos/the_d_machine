@@ -5,12 +5,13 @@ Two-pass OpenSTA run on the option-C netlist.
 usage: sta_run.py LIB WORKDIR [PERIOD_NS]
   WORKDIR has cpu_c.v, cpu_c_probe.v, en_probes.json (post.py).
   CLOCK_GEN (default LIB's folder/clock_gen.json, from clockgen.py) describes the clock generator; CLK_PHASE
-  (default sys_clk1) names the output that drives clk. The generator sets the period (unless PERIOD_NS is
+  (default sys_clk1) names the output that drives clk, CLK_N_PHASE (default sys_clk5) the one that drives clk_n. The generator sets the period (unless PERIOD_NS is
   given), the high time and the rise/fall slews on clk, all at the load the clk net puts on it. Without the
   file, clk is an ideal 50 % clock with zero slew.
 
-Pass 1: clock clk on the clk port (propagated). The phase latches (EN on clk or ~clk) launch; report the
-        arrival of the falling edge of every latch enable net (probe ports) = when that latch closes.
+Pass 1: clocks clk and clk_n on their ports (propagated). Report when every latch enable net (probe port) falls,
+        i.e. when that latch closes: through clk_n for enables gated by it, else through clk. For gated enables
+        also report when the decode in front of the gate settles, which must be before clk_n rises.
 Pass 2: one ideal clock per enable net, on its LATCH EN pins, rising at the pass-1 closing time (max).
         A latch counts as capturing and launching at that edge (see libgen.py). Inputs arrive and outputs
         are required at the clk rising edge (virtual clock vclk). rst and interrupts are asynchronous.
@@ -37,50 +38,109 @@ def interp(xs, ys, x):
             return ys[k - 1] + (ys[k] - ys[k - 1]) * (x - xs[k - 1]) / (xs[k] - xs[k - 1])
 
 probes = json.load(open(os.path.join(wd, "en_probes.json")))      # port name -> bit id
-# ---------------- clock source ----------------
-clk_sdc = [f"create_clock -name clk -period {P} [get_ports clk]"]
-src = {"phase": "ideal", "load_pf": 0.0, "period": P, "high": P / 2, "rise_slew": 0.0, "fall_slew": 0.0}
+# ---------------- clock sources ----------------
+# clk rises at 0. clk_n, if the design has it, is placed relative to clk as the generator makes them.
+netv = open(os.path.join(wd, "cpu_c.v")).read()
+has_clk_n = re.search(r"^\s*input\s+clk_n\s*;", netv, re.M) is not None
+clocks = {"clk": os.environ.get("CLK_PHASE", "sys_clk1")}
+if has_clk_n:
+    clocks["clk_n"] = os.environ.get("CLK_N_PHASE", "sys_clk5")
+clk_sdc, src = [], {}
+loads = {}
 if cg:
-    out = run(f"read_liberty {lib}\nread_verilog {wd}/cpu_c.v\nlink_design Cpu\nreport_net -digits 2 clk", "clknet")
-    load = float(re.search(r"Total capacitance:\s*([\d.]+)", out).group(1))
-    ph = os.environ.get("CLK_PHASE", "sys_clk1")
-    d = {k: interp(cg["loads_pf"], v, load) for k, v in cg["phases"][ph].items()}
-    high = (d["fall"] - d["rise"]) * P / cg["period"]          # scales with the crystal if PERIOD_NS is given
-    clk_sdc = [f"create_clock -name clk -period {P} -waveform {{0 {high:.2f}}} [get_ports clk]",
-               f"set_input_transition -rise {d['rise_slew']:.2f} [get_ports clk]",
-               f"set_input_transition -fall {d['fall_slew']:.2f} [get_ports clk]"]
-    print(f"clk = {ph} of {cg['source']} into {load:.1f} pF: period {P:.1f} ns, high {high:.1f} ns, "
-          f"slew rise {d['rise_slew']:.1f} fall {d['fall_slew']:.1f} ns")
-    src = {"phase": ph, "load_pf": load, "period": P, "high": high, "rise_slew": d["rise_slew"],
-           "fall_slew": d["fall_slew"]}
+    out = run(f"read_liberty {lib}\nread_verilog {wd}/cpu_c.v\nlink_design Cpu\n" +
+              "\n".join(f'puts "NET {c}"\nreport_net -digits 2 {c}' for c in clocks), "clknet")
+    for c, body in re.findall(r"NET (\S+)\n(.*?)(?=NET |\Z)", out, re.S):
+        loads[c] = float(re.search(r"Total capacitance:\s*([\d.]+)", body).group(1))
+ref = None
+for c, ph in clocks.items():
+    if cg:
+        d = {k: interp(cg["loads_pf"], v, loads[c]) for k, v in cg["phases"][ph].items()}
+        scale = P / cg["period"]                 # edges scale with the crystal if PERIOD_NS is given
+        if ref is None: ref = d["rise"]
+        r = ((d["rise"] - ref) * scale) % P
+        f = r + (d["fall"] - d["rise"]) * scale
+        rs, fs = d["rise_slew"], d["fall_slew"]
+    else:
+        ph = "ideal"
+        r, f, rs, fs = (0.0, P / 2, 0.0, 0.0) if c == "clk" else (P / 2, P, 0.0, 0.0)
+    assert f < P + 1e-6, f"{c}: falling edge {f:.1f} past the period; rotate the waveform"
+    clk_sdc += [f"create_clock -name {c} -period {P} -waveform {{{r:.2f} {f:.2f}}} [get_ports {c}]",
+                f"set_input_transition -rise {rs:.2f} [get_ports {c}]",
+                f"set_input_transition -fall {fs:.2f} [get_ports {c}]"]
+    src[c] = {"phase": ph, "load_pf": loads.get(c, 0.0), "period": P, "rise": r, "fall": f, "high": f - r,
+              "rise_slew": rs, "fall_slew": fs}
+    print(f"{c} = {ph}{' of ' + cg['source'] if cg else ''} into {loads.get(c, 0.0):.1f} pF: period {P:.1f} ns, "
+          f"rises {r:.1f} falls {f:.1f} ns, slew rise {rs:.1f} fall {fs:.1f} ns")
 json.dump(src, open(os.path.join(wd, "clk_source.json"), "w"), indent=1)
+clock_ports = " ".join(clocks)
+# The RTL has a loop through the MMU's access-violation flag: writing the MMU register (bus_wr & clk_n) clears the flag,
+# and the flag (av) gates bus_wr. STA has to cut it somewhere; cut it at the RS flops (whose set/clear arcs OpenSTA
+# doesn't time by default anyway), so that it doesn't pick an arc on the clk_n path.
+rsl = re.findall(r"^\s*RSL (\S+) ", netv, re.M)
+loop_cuts = [f"set_disable_timing [get_cells {{{' '.join(rsl)}}}]"] if rsl else []
+
 # ---------------- pass 1 ----------------
+# For each enable net (probe port): when it closes (its falling edge), through clk_n for enables gated by it, else
+# through the decode of the phase register. For gated enables also when the decode in front of the gate has settled
+# after the phase change, which must be before clk_n rises and opens the gate.
 t = [f"read_liberty {lib}", f"read_verilog {wd}/cpu_c_probe.v", "link_design Cpu"] + clk_sdc + [
      "set_propagated_clock [all_clocks]",
-     "set_input_delay 0 -clock clk [delete_from_list [all_inputs] [get_ports clk]]",
+     f"set_input_delay 0 -clock clk [delete_from_list [all_inputs] [get_ports {{{clock_ports}}}]]",
      "set_output_delay 0 -clock clk [all_outputs]",
      "set_false_path -from [get_ports {rst interrupts*}]"]
+# Pass 1 only needs paths launched by the phase register and the clock paths through the enable gating. The other
+# latches' enables and the RS flops are disconnected: through them the clock network has loops (e.g. the MMU control
+# register's output feeds av, which gates bus_wr, its own enable), and STA would cut those at arbitrary arcs, possibly
+# on the clk_n path.
+probe_v = open(os.path.join(wd, "cpu_c_probe.v")).read()
+cut = []
+for inst, pins in re.findall(r"^\s*LATCH (\S+) \((.*?)\);", probe_v, re.M):
+    if not inst.startswith("L_sequencer_phase_"):
+        cut.append(f"disconnect_pin {re.search(r'[.]EN[(]([^)]*)[)]', pins).group(1)} {inst}/EN")
+for inst, pins in re.findall(r"^\s*RSL (\S+) \((.*?)\);", probe_v, re.M):
+    for pin in ("R", "S"):
+        cut.append(f"disconnect_pin {re.search(rf'[.]{pin}[(]([^)]*)[)]', pins).group(1)} {inst}/{pin}")
+t[3:3] = cut
+phase_regs = "[get_cells L_sequencer_phase_*]"      # the phase register: everything decoded from it changes after clk rises
 for p in probes:
-    for edge in ("fall", "rise"):
-        for mm in ("max", "min"):
-            t.append(f'puts "PROBE {p} {edge} {mm}"')
-            t.append(f"report_checks -{edge}_to [get_ports {p}] -path_delay {mm} -format end")
+    for mm in ("max", "min"):
+        if has_clk_n:
+            t.append(f'puts "PROBE {p} close_clk_n {mm}"')
+            t.append(f"report_checks -from [get_ports clk_n] -fall_to [get_ports {p}] -path_delay {mm} -format end")
+        t.append(f'puts "PROBE {p} close_phase {mm}"')
+        t.append(f"report_checks -from {phase_regs} -fall_to [get_ports {p}] -path_delay {mm} -format end")
+    t.append(f'puts "PROBE {p} settle max"')
+    t.append(f"report_checks -from {phase_regs} -to [get_ports {p}] -path_delay max -format end")
 out = run("\n".join(t), "pass1")
-lat = {}
+raw = {}
 for blk in out.split("PROBE ")[1:]:
     head, body = blk.split("\n", 1)
-    p, edge, mm = head.split()
+    p, what, mm = head.split()
     m = re.search(r"^\S+ \(output\)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)", body, re.M)
     if not m:
         m = re.search(rf"^{re.escape(p)}\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)", body, re.M)
     if m:
         req, arr, slack = map(float, m.groups())
-        lat.setdefault(p, {})[f"{edge}_{mm}"] = arr
-# clk itself (phase slave latches) closes / launches at 0
-print("enable nets: closing (fall) delay after clk rise, ns [min, max]")
-for p, v in sorted(lat.items(), key=lambda kv: -kv[1].get("fall_max", 0)):
-    print(f"  {p:14s} fall {v.get('fall_min', float('nan')):7.1f} {v.get('fall_max', float('nan')):7.1f}   "
-          f"rise {v.get('rise_min', float('nan')):7.1f} {v.get('rise_max', float('nan')):7.1f}")
+        raw.setdefault(p, {})[f"{what}_{mm}"] = arr
+# closing time relative to the clk rising edge that ends the phase
+lat = {}
+gated = {}
+for p, v in raw.items():
+    if "close_clk_n_max" in v:          # gated: closes when clk_n falls, just before the end of the period
+        gated[p] = True
+        lat[p] = {"fall_max": v["close_clk_n_max"] - P, "fall_min": v["close_clk_n_min"] - P,
+                  "settle": v.get("settle_max", float("nan"))}
+    else:                               # not gated: closes when its decode falls after the phase change
+        gated[p] = False
+        lat[p] = {"fall_max": v.get("close_phase_max", 0.0), "fall_min": v.get("close_phase_min", 0.0)}
+print("enable nets: closing (fall) time relative to the clk rise that ends the phase, ns [min, max]")
+if has_clk_n:
+    print(f"  gated enables must have settled before clk_n rises at {src['clk_n']['rise']:.1f} ns")
+for p, v in sorted(lat.items(), key=lambda kv: -kv[1]["fall_max"]):
+    extra = (f"   decode settles {v['settle']:7.1f}, margin {src['clk_n']['rise'] - v['settle']:6.1f}" if gated[p]
+             else "   NOT gated by clk_n")
+    print(f"  {p:14s} {v['fall_min']:7.1f} {v['fall_max']:7.1f}{extra}")
 json.dump(lat, open(os.path.join(wd, "en_latency.json"), "w"), indent=1)
 
 # ---------------- pass 2 ----------------
@@ -91,19 +151,22 @@ for inst, en in re.findall(r"^\s*LATCH (\S+) \(.*?\.EN\(([^)]+)\)", net, re.M):
 bit2probe = {f"n{b}": p for p, b in probes.items()}
 clkinfo = []
 t = [f"read_liberty {lib}", f"read_verilog {wd}/cpu_c.v", "link_design Cpu",
-     f"create_clock -name vclk -period {P}"]
+     f"create_clock -name vclk -period {P}"] + loop_cuts
 for k, (en, insts) in enumerate(sorted(groups.items())):
     p = bit2probe.get(en, en)
-    Lmax = lat.get(p, {}).get("fall_max", 0.0) if p != "clk" else 0.0
-    Lmin = lat.get(p, {}).get("fall_min", 0.0) if p != "clk" else 0.0
-    if p not in lat and p != "clk":
+    if p in clocks:                     # EN is a clock port: closes at that clock's falling edge
+        Lmax = Lmin = 0.0 if p == "clk" else src[p]["fall"] - P
+    else:
+        Lmax = lat.get(p, {}).get("fall_max", 0.0)
+        Lmin = lat.get(p, {}).get("fall_min", 0.0)
+    if p not in lat and p not in clocks:
         print(f"  note: no enable timing for {en} ({p}); using 0")
     pins = " ".join(f"{i}/EN" for i in insts)
     t.append(f"create_clock -name en_{k} -period {P} -waveform {{0 {P / 2:.2f}}} [get_pins {{{pins}}}]")
     t.append(f"set_clock_latency -source -max {Lmax:.2f} [get_clocks en_{k}]")
     t.append(f"set_clock_latency -source -min {Lmin:.2f} [get_clocks en_{k}]")
     clkinfo.append((f"en_{k}", p, len(insts), Lmin, Lmax))
-t += ["set_input_delay 0 -clock vclk [delete_from_list [all_inputs] [get_ports {clk rst interrupts*}]]",
+t += [f"set_input_delay 0 -clock vclk [delete_from_list [all_inputs] [get_ports {{{clock_ports} rst interrupts*}}]]",
       "set_output_delay 0 -clock vclk [all_outputs]",
       "set_false_path -from [get_ports {rst interrupts*}]",
       'puts "WORST"', "report_checks -path_delay max -fields {fanout cap slew} -digits 1",

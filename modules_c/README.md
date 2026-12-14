@@ -89,7 +89,7 @@ Latch setup is 13 ns for a rising D and 8 ns for a falling D; hold is negative (
    - counts boards;
    - writes `build/synth/cpu_c.v`.
 7. **`clockgen.py`** characterizes the clock generator `circuit_sims/bjt/clock_gen.asc` and writes `lib/clock_gen.json` (see Clock below). `asc2net.py` converts the LTspice schematic.
-8. **`sta_run.py`** and **`sta_report.py`** run OpenSTA in two passes. `clk` takes its period, high time and slews from `lib/clock_gen.json`, at the load the `clk` net puts on the generator; `CLK_PHASE` picks the output (default `sys_clk1`), `PERIOD=ns` overrides the period.
+8. **`sta_run.py`** and **`sta_report.py`** run OpenSTA in two passes. `clk` and `clk_n` take their edges and slews from `lib/clock_gen.json`, at the load each net puts on the generator; `CLK_PHASE` and `CLK_N_PHASE` pick the outputs (default `sys_clk1` and `sys_clk5`), `PERIOD=ns` overrides the period.
 
 Results are written to `build/`.
 
@@ -97,18 +97,18 @@ Results are written to `build/`.
 
 | Board | Count |
 |---|---|
-| AOI 3×2 (171 gates + 9 RS flops = 180 gates) | 36 |
-| 2-input gate (166 gates) | 17 |
-| 8-bit latch (165 bits in 20 enable/set groups) | 29 |
+| AOI 3×2 (174 gates + 9 RS flops = 183 gates) | 37 |
+| 2-input gate (171 gates) | 18 |
+| 8-bit latch (165 bits in 18 enable/set groups) | 27 |
 | 3→8 decoder | 8 |
 | ALU slice, even / odd | 8 / 8 |
 | **Total** | **106** |
 
-Most of the 29 latch boards are partly empty: 11 enable/set groups hold 1–8 bits. 14 inverters remain:
+Most of the 27 latch boards are partly empty: 9 enable/set groups hold 1–8 bits. 13 inverters remain:
 
 - 8 on `RSL.Q`;
-- 4 on input ports;
-- 2 on a decoder output.
+- 4 on decoder outputs;
+- 1 on `rst`.
 
 ## Clock (`lib/clock_gen.json`)
 
@@ -127,45 +127,62 @@ At the 108 pF of the `clk` net:
 - Each output's rise slew grows with load: 12 ns at 30 pF, 20 ns at 100 pF, 48 ns at 300 pF.
 - The crystal oscillator first runs at about 10 MHz without the crystal (the amplifier oscillating through the crystal's 5 pF shunt capacitance). The crystal takes over after about 100 µs (25, −25 and 125 °C; `clockgen.py --osc`). The divider's reset releases after 1.1 µs, so for the first ~100 µs the clocks run about 25 % fast. The CPU's reset has to outlast this; with a real crystal start-up is milliseconds anyway.
 
+### Clocking the CPU
+
+The CPU has two clock inputs (`rtl/cpu.py`):
+
+- `clk`, from `sys_clk1`. The phase register changes when it rises.
+- `clk_n`, from `sys_clk5`. It is a separate pin, not an inverter: it falls about 10 ns before `clk` rises.
+
+Every latch enable that is decoded from the phase is ANDed with `clk_n`. A latch is then open only in the second half of its phase, and all latches close together when `clk_n` falls, before the phase changes. In the first half of the phase the decode settles, so the enables open cleanly when `clk_n` rises. The phase master latch and the RS-flop clear terms use `clk_n` in place of `~clk`.
+
+The address latch `l_bus_a` is the exception: it is still enabled by the decoded phase alone (see Hold).
+
 ## Timing (`build/synth/sta_report.txt`)
 
 The model is deliberately pessimistic:
 
 - Every latch is a flip-flop that captures and launches at the end of its phase, the `clk` rising edge plus its enable's delay. No time borrowing.
 - Every latch-to-latch path therefore gets one `clk` period.
-- Pass 1 measures each enable's closing delay after `clk` rises. It ranges from 10 ns (`~clk` for the phase master) to 140 ns (enables decoded from the phase).
-- Pass 2 applies those delays as clock source latency.
-- `clk` is `sys_clk1`: 500 ns period, 240 ns high, 21 ns rise and 9 ns fall slew.
+- Pass 1 measures when each enable falls: through `clk_n` for the gated enables, through the phase decode for the others. It also checks that every gated enable's decode has settled before `clk_n` rises.
+- Pass 2 applies those closing times as clock source latency.
+- `clk` is `sys_clk1` into 48 pF: 500 ns period, 242 ns high, 15 ns rise and 8 ns fall slew.
+- `clk_n` is `sys_clk5` into 214 pF: rises 261 ns and falls 495.5 ns after `clk` rises, 36 ns rise and 10 ns fall slew.
 - Inputs arrive, and outputs are required, at the `clk` rising edge.
 - `rst` and `interrupts` are asynchronous (false paths).
 
-Result: **minimum `clk` period 643 ns** (setup), so the 2 MHz clock fails by up to 143 ns.
+Latch enables:
+
+- The gated enables close 15–61 ns after `clk` rises; each enable's own spread is under 25 ns. Before gating, they closed anywhere from 15 to 140 ns after `clk`.
+- The phase master closes 4.5 ns before `clk` rises.
+- Every gated decode settles at least 125 ns before `clk_n` rises.
+
+Result: **minimum `clk` period 644 ns** (setup), so the 2 MHz clock fails by up to 144 ns. Gating the enables did not change this.
 
 The worst path is `inst` → opcode decoder → control → `alu_a` decoder (one output loads 16 inputs, 241 pF) → operand select → 16-bit ripple carry (44 ns into slice 0, then 15 × 14–16 ns) → `skip` logic. With the single-polarity slice (26 ns per bit) it was 818 ns.
 
-Other register groups:
-
 | Register | Minimum period | Slack at 500 ns |
 |---|---|---|
-| `skip` | 643 ns | −143 ns |
-| `bus_a` (via MMU) | 631 ns | −131 ns |
-| `block_fetch`, `block_operand` | 615 ns | −115 ns |
-| `alu_result` | 561 ns | −61 ns |
-| `bus_d_out` | 550 ns | −50 ns |
+| `skip` | 644 ns | −144 ns |
+| `block_fetch`, `block_operand` | 600 ns | −100 ns |
+| `bus_a` (via MMU) | 577 ns | −77 ns |
+| `bus_d_out` | 559 ns | −59 ns |
+| `alu_result` | 556 ns | −56 ns |
 
 All other registers need under 250 ns.
 
-The 643 ns is an upper bound. `inst` is loaded in phase 0 and is stable from then on, so the ~240 ns of decode in front of the ALU is probably not needed in the phase where the ALU runs.
+The 644 ns is an upper bound. `inst` is loaded in phase 0 and is stable from then on, so the ~240 ns of decode in front of the ALU is probably not needed in the phase where the ALU runs.
 
-Hold: 123 of 200 reported endpoints fail, worst −76 ns.
+Hold: 52 endpoints fail, worst −10 ns (before gating: 123, worst −76 ns).
 
-- `bus_d_out` and `inst` (32 bits) fail from the `bus_d_in` inputs: memory data with zero hold after `clk` assumed.
-- The rest are latch to latch between neighbouring phases (`r0`/`r1`/`sp` from `alu_result`, `mmu_ctrl` and `int_en` from `bus_d_out`, …). The destination's enable closes up to 140 ns after `clk`, while the source's enable has already opened for the next phase. Gating the enables with the generator's other phases would fix the closing times.
+- `r0`, `r1`, `sp` (48 bits, −10 ns) are an artifact of the one-period model. It checks them against `alu_result` at the end of phase 4, but they are only enabled in phase 5, and `alu_result` doesn't open again until the second half of phase 0.
+- `bus_a` (4 bits, −8 ns) is real. `l_bus_a` is not gated: the memory needs the address from the start of phases 0 and 2, and the latch passes it through as soon as it opens. Gating it would delay the address by half a phase. Fixing this needs a change to the bus cycle, for example a second address latch loaded in phases 5 and 1.
+- The `bus_d_in` hold failures are gone (data closes 15–19 ns after `clk`), but the memory's hold time is still assumed to be zero.
 
 ## Next steps
 
 - Latch-aware timing, or case analysis per phase, to replace the one-period-per-latch bound. This needs the phase in which each register is read.
 - Memory timing on the `bus_a` → `bus_d_in` paths (currently zero).
-- Use the other `sys_clk` phases: `sys_clk5` in place of the three `~clk` inverters, and phase-gated latch enables.
+- Gate `l_bus_a` too, which needs the address computed and latched one phase earlier (see Hold).
 - A 2-bit adder board for the MMU (it would halve its ~580 transistors; it should use the same alternating carry).
 - Decide the transistor budget for `latch8` and the slice boards.
