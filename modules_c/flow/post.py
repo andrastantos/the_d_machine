@@ -1,0 +1,241 @@
+#!/usr/bin/python3
+"""
+Post-process the Yosys mapping (mapped.json) for the option-C boards:
+  * fold inverters: an INV whose input comes from a gate (or a latch) becomes that gate's other output
+    (a complementary view of the same physical gate) or the latch's QN;
+  * group complementary views with the same inputs into one physical gate;
+  * count boards; write the STA netlist (and a variant with probe ports on the latch enables).
+
+usage: post.py mapped.json OUTDIR
+"""
+import json, sys, os, math, re
+from collections import defaultdict, Counter
+
+COMP = {"AO222": "AOI222", "AO221": "AOI221", "AO211": "AOI211", "AO22": "AOI22", "AO21": "AOI21",
+        "OR3": "NOR3", "OR2": "NOR2", "AND2": "NAND2", "BUF": "INV"}
+COMP.update({v: k for k, v in list(COMP.items())})
+AOI_BOARD = {"AO222", "AOI222", "AO221", "AOI221", "AO211", "AOI211", "AO22", "AOI22", "AO21", "AOI21", "OR3", "NOR3", "OR2", "NOR2"}
+NAND_BOARD = {"AND2", "NAND2", "BUF", "INV"}
+OUTPINS = {"LATCH": ("Q", "QN"), "RSL": ("Q",), "DEC38": tuple(f"O{k}" for k in range(8)),
+           "ALU_SLICE": ("o_out", "c_out", "a_n_out")}
+
+def outpins(c):
+    return [p for p, d in c["port_directions"].items() if d == "output"]
+
+def main(fn, out):
+    d = json.load(open(fn))
+    m = d["modules"]["Cpu"]
+    cells = m["cells"]
+    for n in [n for n, c in cells.items() if c["type"].startswith("$scopeinfo")]: del cells[n]
+    # public names of bits (kept across the rewiring below, for readable instance names)
+    bitnames = {}
+    for nn, nv in m["netnames"].items():
+        if nv.get("hide_name"): continue
+        for i, b in enumerate(nv["bits"]):
+            if isinstance(b, int):
+                nm = f"{nn}[{i}]" if len(nv["bits"]) > 1 else nn
+                if b not in bitnames or len(nm) < len(bitnames[b]): bitnames[b] = nm
+    m["_bitnames"] = bitnames
+    def carry_name(old, new):
+        if old in bitnames and (new not in bitnames or len(bitnames[old]) < len(bitnames[new])):
+            bitnames[new] = bitnames[old]
+    # ---------------- fold inverters ----------------
+    def drivers():
+        drv = {}
+        for n, c in cells.items():
+            for p in outpins(c):
+                for b in c["connections"].get(p, []):
+                    drv[b] = (n, p)
+        return drv
+    def inputs_key(c):
+        return tuple(sorted((p, tuple(map(str, v))) for p, v in c["connections"].items() if c["port_directions"][p] == "input"))
+    def rename_bit(old, new):
+        for c in cells.values():
+            for p, v in c["connections"].items():
+                if c["port_directions"][p] == "input":
+                    c["connections"][p] = [new if b == old else b for b in v]
+        for pn, pv in m["ports"].items():
+            if pv["direction"] == "output":
+                pv["bits"] = [new if b == old else b for b in pv["bits"]]
+    stats = Counter()
+    # buffers ABC leaves for plain wires: connect around them
+    for n in [n for n, c in cells.items() if c["type"] == "BUF"]:
+        a, y = cells[n]["connections"]["A"][0], cells[n]["connections"]["Y"][0]
+        del cells[n]
+        carry_name(y, a)
+        rename_bit(y, a)
+        stats["buffers removed"] += 1
+    group = {}          # cell -> physical gate id
+    gid = [0]
+    def new_group(*names):
+        g = None
+        for n in names:
+            if n in group: g = group[n]
+        if g is None:
+            gid[0] += 1; g = gid[0]
+        for n in names: group[n] = g
+    changed = True
+    while changed:
+        changed = False
+        drv = drivers()
+        sig = {}
+        for n, c in cells.items():
+            if c["type"] in COMP: sig.setdefault((c["type"], inputs_key(c)), n)
+        for n in list(cells):
+            c = cells.get(n)
+            if not c or c["type"] != "INV": continue
+            x = c["connections"]["A"][0]
+            y = c["connections"]["Y"][0]
+            if x not in drv: continue
+            dn, dp = drv[x]
+            dc = cells[dn]
+            if dc["type"] in COMP and dc["type"] != "INV":
+                ct = COMP[dc["type"]]
+                sib = sig.get((ct, inputs_key(dc)))
+                if sib and sib != n:
+                    rename_bit(y, cells[sib]["connections"]["Y"][0]); del cells[n]; new_group(dn, sib)
+                    stats["inv folded into an existing complementary view"] += 1
+                else:
+                    nc = {"type": ct, "port_directions": dict(dc["port_directions"]),
+                          "connections": {p: (list(v) if p != "Y" else [y]) for p, v in dc["connections"].items()}}
+                    name = f"{dn}_c"
+                    cells[name] = nc; del cells[n]; new_group(dn, name)
+                    sig[(ct, inputs_key(nc))] = name
+                    stats["inv turned into the driver's other output"] += 1
+                changed = True; break
+            if dc["type"] == "LATCH" and dp in ("Q", "QN"):
+                other = "QN" if dp == "Q" else "Q"
+                ob = dc["connections"].get(other)
+                if ob and ob[0] not in ("x", "z"):
+                    carry_name(y, ob[0])
+                    rename_bit(y, ob[0])
+                else:
+                    dc["connections"][other] = [y]; dc["port_directions"][other] = "output"
+                del cells[n]
+                stats["inv folded into a latch's other output"] += 1
+                changed = True; break
+    drv = drivers()
+    inv_src = Counter()
+    for c in cells.values():
+        if c["type"] == "INV":
+            x = c["connections"]["A"][0]
+            inv_src[cells[drv[x][0]]["type"] + "." + drv[x][1] if x in drv else "input port"] += 1
+    stats_inv = ", ".join(f"{k} {v}" for k, v in inv_src.most_common())
+    # group remaining complementary pairs
+    sig = defaultdict(list)
+    for n, c in cells.items():
+        if c["type"] in COMP:
+            base = min(c["type"], COMP[c["type"]])
+            sig[(base, inputs_key(c))].append(n)
+    for k, ns in sig.items():
+        types = set(cells[n]["type"] for n in ns)
+        if len(ns) > 1: new_group(*ns)
+    for n, c in cells.items():
+        if c["type"] in COMP and n not in group: new_group(n)
+    # ---------------- count ----------------
+    phys = defaultdict(set)
+    for n, g in group.items():
+        phys["aoi32" if cells[n]["type"] in AOI_BOARD else "nand2"].add(g)
+    types = Counter(c["type"] for c in cells.values())
+    latch_groups = Counter()
+    for c in cells.values():
+        if c["type"] == "LATCH":
+            latch_groups[(str(c["connections"]["EN"][0]), str(c["connections"]["S"][0]))] += 1
+    n_aoi = len(phys["aoi32"]) + types["RSL"]
+    n_nand = len(phys["nand2"])
+    boards = {
+        "aoi32 (5 gates)": math.ceil(n_aoi / 5),
+        "nand2 (10 gates)": math.ceil(n_nand / 10),
+        "latch8": sum(math.ceil(v / 8) for v in latch_groups.values()),
+        "dec38": types["DEC38"],
+        "alu_slice": types["ALU_SLICE"],
+    }
+    rep = []
+    rep.append("cell views after folding: " + ", ".join(f"{k} {v}" for k, v in sorted(types.items())))
+    rep.append("folding: " + ", ".join(f"{v} {k}" for k, v in stats.items()))
+    rep.append("remaining inverters are fed by: " + stats_inv)
+    rep.append(f"physical gates: AOI 3x2 {len(phys['aoi32'])} (+{types['RSL']} RS flops) -> {n_aoi}; 2-input {n_nand}")
+    rep.append(f"latch bits {types['LATCH']} in {len(latch_groups)} (enable, set) groups: "
+               + " ".join(str(v) for v in sorted(latch_groups.values(), reverse=True)))
+    rep.append("boards: " + ", ".join(f"{k} {v}" for k, v in boards.items()) + f"; total {sum(boards.values())}")
+    print("\n".join(rep))
+    open(os.path.join(out, "boards.txt"), "w").write("\n".join(rep) + "\n")
+    # ---------------- netlist ----------------
+    write_netlist(m, cells, os.path.join(out, "cpu_c.v"), probes=False)
+    en_nets = write_netlist(m, cells, os.path.join(out, "cpu_c_probe.v"), probes=True)
+    json.dump(en_nets, open(os.path.join(out, "en_probes.json"), "w"), indent=1)
+
+def write_netlist(m, cells, fn, probes):
+    name = {}
+    port_bits = []
+    for pn, pv in m["ports"].items():
+        for i, b in enumerate(pv["bits"]):
+            ref = f"{pn}[{i}]" if len(pv["bits"]) > 1 else pn
+            port_bits.append((pn, pv["direction"], ref, b))
+    assigns = []
+    for pn, dirn, ref, b in port_bits:
+        if dirn == "input" and b not in name: name[b] = ref
+    for pn, dirn, ref, b in port_bits:
+        if dirn == "output":
+            if isinstance(b, str): assigns.append(f"  assign {ref} = 1'b{b if b in '01' else '0'};")
+            elif b not in name: name[b] = ref
+            else: assigns.append(f"  assign {ref} = {name[b]};")
+    probe_ports = {}
+    if probes:
+        for n, c in sorted(cells.items()):
+            if c["type"] == "LATCH":
+                b = c["connections"]["EN"][0]
+                if isinstance(b, int) and b not in probe_ports:
+                    if b in name:      # already a port (clk)
+                        probe_ports[b] = name[b]
+                    else:
+                        probe_ports[b] = f"en_probe_{len(probe_ports)}"; name[b] = probe_ports[b]
+    def bitname(b):
+        if isinstance(b, str): return "1'b" + (b if b in "01" else "0")
+        if b not in name: name[b] = f"n{b}"
+        return name[b]
+    # readable instance names for latches / RS flops: the register bit they drive
+    bitnames = m["_bitnames"]
+    used = set()
+    def inst_name(n, c):
+        if c["type"] == "LATCH" and not n.startswith("$"):
+            base = "L_" + re.sub(r"\$_DLATCH\w*$", "", n.lstrip("\\"))
+        elif c["type"] in ("LATCH", "RSL"):
+            for pin in ("Q", "QN"):
+                b = c["connections"].get(pin, [None])[0]
+                if b in bitnames:
+                    base = ("L_" if c["type"] == "LATCH" else "RS_") + bitnames[b] + ("_n" if pin == "QN" else "")
+                    break
+            else:
+                base = n
+        else:
+            base = "u_" + n.lstrip("\\$")
+        safe = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in base).strip("_")
+        while safe in used: safe += "_"
+        used.add(safe)
+        return safe
+    inst = []
+    for n, c in sorted(cells.items()):
+        conns = []
+        for p, v in c["connections"].items():
+            if not v: continue
+            conns.append(f".{p}({bitname(v[0])})")
+        safe = inst_name(n, c)
+        inst.append(f"  {c['type']} {safe} ({', '.join(conns)});")
+    ports = []
+    decl = []
+    for pn, pv in m["ports"].items():
+        w = len(pv["bits"])
+        decl.append(f"  {pv['direction']} {'[' + str(w - 1) + ':0] ' if w > 1 else ''}{pn};")
+        ports.append(pn)
+    extra = [p for p in probe_ports.values() if p.startswith("en_probe_")]
+    for p in extra:
+        decl.append(f"  output {p};"); ports.append(p)
+    portset = set(v for v in name.values() if "[" in v or v in m["ports"] or v in extra)
+    wires = sorted(set(v for v in name.values() if v not in portset and not v.split("[")[0] in m["ports"]))
+    txt = [f"module Cpu ({', '.join(ports)});"] + decl + [f"  wire {w};" for w in wires] + assigns + inst + ["endmodule"]
+    open(fn, "w").write("\n".join(txt) + "\n")
+    return {v: k for k, v in probe_ports.items()}
+
+if __name__ == "__main__":
+    main(sys.argv[1], sys.argv[2])

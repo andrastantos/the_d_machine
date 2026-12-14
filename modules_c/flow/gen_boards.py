@@ -1,0 +1,346 @@
+#!/usr/bin/python3
+"""
+Generate the option-C gate and latch boards as flat KiCad schematics, in the aoi_4x4 logic family:
+PNP emitter-follower AND inputs (520 ohm), NPN emitter-follower OR (220/220 divider), Schottky-clamped
+inverter with a 100 ohm pull-up (~OUT), NPN follower + second clamped inverter (OUT).
+
+usage: gen_boards.py OUTDIR
+writes OUTDIR/<board>/<board>.kicad_sch (+ .kicad_pro, lib tables) for aoi32, nand2, latch8 and alu_slice,
+and OUTDIR/<board>/<board>.ports.json (signal names and edge-connector pins) for characterization.
+Symbols and instance templates are taken from modules/aoi_4x4. Every run makes new UUIDs.
+"""
+import re, uuid, sys, os, json, shutil
+from collections import defaultdict
+
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # modules_c/flow -> repo
+SRC = os.path.join(REPO, "modules/aoi_4x4/aoi_4x4.kicad_sch")
+src = open(SRC).read()
+
+def block_at(s, i):
+    d = 0
+    for k in range(i, len(s)):
+        if s[k] == "(": d += 1
+        elif s[k] == ")":
+            d -= 1
+            if d == 0: return s[i:k + 1]
+    raise ValueError
+
+KEEP = ("Device:R_Small_US", "Simulation_SPICE:0", "power:VCC", "tcomp:2N3904", "tcomp:2N3906", "tcomp:BAT54LT1G",
+        "tcomp:PCIe_4x_edge")
+LIBSYM = block_at(src, src.find("(lib_symbols"))
+parts = [block_at(LIBSYM, m.start() + 3) for m in re.finditer(r'\n\t\t\(symbol "([^"]+)"', LIBSYM) if m.group(1) in KEEP]
+LIB_SYMBOLS = "(lib_symbols\n\t\t" + "\n\t\t".join(parts) + "\n\t)"
+TEMPLATES = {}
+for lib in KEEP:
+    i = src.find(f'(lib_id "{lib}")'); i = src.rfind("\n\t(symbol", 0, i) + 2
+    TEMPLATES[lib] = block_at(src, i)
+PNP, NPN, D, R = "tcomp:2N3906", "tcomp:2N3904", "tcomp:BAT54LT1G", "Device:R_Small_US"
+
+# edge connector pin offsets (schematic coordinates, symbol at rot 0)
+def conn_pin(side, num):
+    ys = {1: 38.1, 2: 35.56, 3: 33.02, 4: 30.48, 5: 27.94, 6: 25.4, 7: 22.86, 8: 20.32, 9: 17.78, 10: 15.24, 11: 12.7}
+    py = ys[num] if num <= 11 else 7.62 - (num - 12) * 2.54
+    return (-5.08 if side == "A" else 7.62), -py
+
+
+class Sheet:
+    def __init__(self, project, title, paper="A2", origin=(10, 25)):
+        self.project, self.title, self.paper = project, title, paper
+        self.dx, self.dy = origin          # everything is drawn relative to this point of the sheet
+        self.root = str(uuid.uuid4())
+        self.items, self.segments, self.labels, self.texts = [], [], [], []
+        self.extra_junctions = []
+        self.refs = defaultdict(int)
+        self.pwr = 0
+
+    def ref(self, prefix):
+        self.refs[prefix] += 1
+        return f"{prefix}{self.refs[prefix]}"
+
+    def place(self, lib, value, x, y, rot=0, mirror=None, ref=None):
+        x, y = round(x + self.dx, 3), round(y + self.dy, 3)
+        if ref is None:
+            ref = self.ref({"tcomp:2N3904": "Q", "tcomp:2N3906": "Q", "tcomp:BAT54LT1G": "D", "Device:R_Small_US": "R",
+                            "tcomp:PCIe_4x_edge": "J"}[lib])
+        t = TEMPLATES[lib]
+        m = re.search(r"\(at ([\d.\-]+) ([\d.\-]+)(?: ([\d.\-]+))?\)", t)
+        dx, dy = x - float(m.group(1)), y - float(m.group(2))
+        t = t[:m.start()] + f"(at {x:g} {y:g} {rot})" + t[m.end():]
+        t = re.sub(r"\n\t\t\(mirror \w\)", "", t)
+        if mirror:
+            t = t.replace(f"(at {x:g} {y:g} {rot})", f"(at {x:g} {y:g} {rot})\n\t\t(mirror {mirror})", 1)
+        head, rest = t.split("(property", 1)
+        rest = re.sub(r"\(at ([\d.\-]+) ([\d.\-]+) ([\d.\-]+)\)",
+                      lambda mm: f"(at {float(mm.group(1)) + dx:.4g} {float(mm.group(2)) + dy:.4g} {mm.group(3)})", rest)
+        t = head + "(property" + rest
+        t = re.sub(r'\(uuid "[^"]+"\)', lambda _: f'(uuid "{uuid.uuid4()}")', t)
+        t = re.sub(r'\(property "Reference" "[^"]*"', f'(property "Reference" "{ref}"', t)
+        t = re.sub(r'\(property "Value" "[^"]*"', f'(property "Value" "{value}"', t)
+        t = re.sub(r'\(project "[^"]*"', f'(project "{self.project}"', t)
+        t = re.sub(r'\(path "[^"]*"', f'(path "/{self.root}"', t)
+        t = re.sub(r'\(reference "[^"]*"\)', f'(reference "{ref}")', t)
+        self.items.append(t)
+        return ref
+
+    def vcc(self, x, y):
+        self.pwr += 1; self.place("power:VCC", "VCC", x, y, ref=f"#PWR{self.pwr:03d}")
+    def gnd(self, x, y):
+        self.pwr += 1; self.place("Simulation_SPICE:0", "GND", x, y, ref=f"#GND{self.pwr:03d}")
+    def wire(self, *pts):
+        self.segments.append([(round(x + self.dx, 3), round(y + self.dy, 3)) for x, y in pts])
+    def label(self, name, x, y, angle):
+        x, y = round(x + self.dx, 3), round(y + self.dy, 3)
+        just = {0: "left bottom", 180: "right bottom", 90: "left bottom", 270: "right bottom"}[angle]
+        self.labels.append(f'''(label "{name}"
+		(at {x:g} {y:g} {angle})
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify {just})
+		)
+		(uuid "{uuid.uuid4()}")
+	)''')
+    def text(self, s, x, y, size=1.27):
+        x, y = round(x + self.dx, 3), round(y + self.dy, 3)
+        s = s.replace('"', '\\"').replace("\n", "\\n")
+        self.texts.append(f'''(text "{s}"
+		(exclude_from_sim yes)
+		(at {x:g} {y:g} 0)
+		(effects
+			(font
+				(size {size} {size})
+			)
+			(justify left)
+		)
+		(uuid "{uuid.uuid4()}")
+	)''')
+
+    # ------------------------------------------------------------------------------------------
+    def gate(self, ox, oy, products, out, outn, title=None):
+        """AOI gate block. products: list of lists of input net names (one PNP each).
+        out = OR of the products (second stage), outn = its complement (first stage)."""
+        PITCH, PNP_DX = 27.94, 20.32
+        P = len(products); L = max(len(p) for p in products)
+        mid = (P - 1) // 2
+        yr0 = oy + 7.62
+        if yr0 + mid * PITCH + 5.08 - 20.32 < oy:           # room for the output stage above the X node
+            yr0 = oy + 20.32 - 5.08 - mid * PITCH
+        x0 = ox + 5.08
+        xe = x0 + 7.62 + (L - 1) * PNP_DX + 2.54 + 12.7      # product emitter followers
+        xX = xe + 7.62                                         # X bus
+        if title:
+            self.text(title, ox, oy, 1.6)
+        for k, ins in enumerate(products):
+            yr = yr0 + k * PITCH
+            self.place(R, "520", x0, yr - 2.54); self.vcc(x0, yr - 5.08)
+            for j, net in enumerate(ins):
+                xp = x0 + 7.62 + j * PNP_DX
+                self.place(PNP, "2N3906", xp, yr + 10.16, mirror="x")
+                self.gnd(xp + 2.54, yr + 15.24)
+                self.wire((xp + 2.54, yr + 5.08), (xp + 2.54, yr))
+                self.wire((xp - 5.08, yr + 10.16), (xp - 7.62, yr + 10.16))
+                self.label(net, xp - 7.62, yr + 10.16, 180)
+            pts = [(x0, yr)] + [(x0 + 7.62 + j * PNP_DX + 2.54, yr) for j in range(len(ins))] + [(xe - 5.08, yr)]
+            self.wire(*pts)
+            self.place(NPN, "2N3904", xe, yr); self.vcc(xe + 2.54, yr - 5.08)
+            self.wire((xe + 2.54, yr + 5.08), (xX, yr + 5.08))
+        if P > 1:
+            self.wire(*[(xX, yr0 + k * PITCH + 5.08) for k in range(P)])
+        ax, ay = xX, yr0 + mid * PITCH + 5.08
+        o = lambda dx, dy: (ax + dx, ay + dy)
+        self.wire(o(0, 0), o(7.62, 0))
+        self.place(R, "220", *o(7.62, 2.54)); self.place(R, "220", *o(7.62, 7.62)); self.gnd(*o(7.62, 10.16))
+        self.wire(o(7.62, 5.08), o(10.16, 5.08), o(12.7, 5.08))
+        self.place(NPN, "2N3904", *o(17.78, 5.08)); self.gnd(*o(20.32, 10.16))
+        self.place(D, "BAT54LT1G", *o(13.97, -5.08), rot=180)
+        self.wire(o(10.16, 5.08), o(10.16, -5.08))
+        self.wire(o(17.78, -5.08), o(20.32, -5.08), o(25.4, -5.08), o(27.94, -5.08))
+        self.place(R, "100", *o(20.32, -12.7)); self.vcc(*o(20.32, -15.24))
+        self.wire(o(20.32, -10.16), o(20.32, -5.08), o(20.32, 0))
+        if outn:
+            self.wire(o(25.4, -5.08), o(25.4, -20.32)); self.label(outn, *o(25.4, -20.32), 90)
+        self.place(NPN, "2N3904", *o(33.02, -5.08)); self.vcc(*o(35.56, -10.16))
+        self.place(R, "220", *o(35.56, 2.54)); self.place(R, "220", *o(35.56, 7.62)); self.gnd(*o(35.56, 10.16))
+        self.wire(o(35.56, 5.08), o(38.1, 5.08), o(40.64, 5.08))
+        self.place(NPN, "2N3904", *o(45.72, 5.08)); self.gnd(*o(48.26, 10.16))
+        self.place(D, "BAT54LT1G", *o(41.91, -5.08), rot=180)
+        self.wire(o(38.1, 5.08), o(38.1, -5.08))
+        self.wire(o(45.72, -5.08), o(48.26, -5.08))
+        self.place(R, "100", *o(48.26, -12.7)); self.vcc(*o(48.26, -15.24))
+        self.wire(o(48.26, -10.16), o(48.26, -7.62), o(48.26, -5.08), o(48.26, 0))
+        if out:
+            self.wire(o(48.26, -7.62), o(53.34, -7.62)); self.label(out, *o(53.34, -7.62), 0)
+
+    def connector(self, x, y, signals):
+        """Edge connector: GND on A10/A11, VCC on B10/B11, signals on B12..B32 then A12..A32."""
+        self.place("tcomp:PCIe_4x_edge", "PCIe_4x_edge", x, y, ref="J1")
+        slots = [("B", n) for n in range(12, 33)] + [("A", n) for n in range(12, 33)]
+        assert len(signals) <= len(slots), "too many signals for the edge connector"
+        pinmap = {}
+        for (side, n), sig in zip(slots, signals):
+            px, py = conn_pin(side, n)
+            px, py = x + px, y + py
+            if side == "A":
+                self.wire((px, py), (px - 5.08, py)); self.label(sig, px - 5.08, py, 180)
+            else:
+                self.wire((px, py), (px + 5.08, py)); self.label(sig, px + 5.08, py, 0)
+            pinmap[sig] = f"{side}{n}"
+        for n in (10, 11):
+            px, py = conn_pin("A", n); self.wire((x + px, y + py), (x + px - 5.08, y + py)); self.gnd(x + px - 5.08, y + py)
+            px, py = conn_pin("B", n); self.wire((x + px, y + py), (x + px + 5.08, y + py)); self.vcc(x + px + 5.08, y + py)
+        pinmap.update({"GND": "A10,A11", "VCC": "B10,B11"})
+        return pinmap
+
+    # ------------------------------------------------------------------------------------------
+    def write(self, path):
+        points = set(p for seg in self.segments for p in seg)
+        def on(p, a, b):
+            (x, y), (x1, y1), (x2, y2) = p, a, b
+            if abs(x1 - x2) < 1e-6 and abs(x - x1) < 1e-6: return min(y1, y2) < y < max(y1, y2)
+            if abs(y1 - y2) < 1e-6 and abs(y - y1) < 1e-6: return min(x1, x2) < x < max(x1, x2)
+            return False
+        edges = []
+        for seg in self.segments:
+            for a, b in zip(seg, seg[1:]):
+                cuts = sorted([p for p in points if on(p, a, b)] + [a, b], key=lambda p: abs(p[0] - a[0]) + abs(p[1] - a[1]))
+                edges += list(zip(cuts, cuts[1:]))
+        deg = defaultdict(int)
+        for a, b in edges: deg[a] += 1; deg[b] += 1
+        junctions = sorted(set([p for p, n in deg.items() if n >= 3] + self.extra_junctions))
+        wire_s = lambda a, b: f'''(wire
+		(pts
+			(xy {a[0]:g} {a[1]:g}) (xy {b[0]:g} {b[1]:g})
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "{uuid.uuid4()}")
+	)'''
+        junc_s = lambda p: f'''(junction
+		(at {p[0]:g} {p[1]:g})
+		(diameter 0)
+		(color 0 0 0 0)
+		(uuid "{uuid.uuid4()}")
+	)'''
+        body = [LIB_SYMBOLS] + [junc_s(p) for p in junctions] + [wire_s(a, b) for a, b in edges] + self.texts + self.labels + self.items
+        out = f'''(kicad_sch
+	(version 20250114)
+	(generator "eeschema")
+	(generator_version "9.0")
+	(uuid "{self.root}")
+	(paper "{self.paper}")
+	(title_block
+		(title "{self.title}")
+	)
+	''' + "\n\t".join(body) + '''
+	(sheet_instances
+		(path "/"
+			(page "1")
+		)
+	)
+	(embedded_fonts no)
+)
+'''
+        open(path, "w").write(out)
+
+
+def project_files(d, name):
+    os.makedirs(d, exist_ok=True)
+    pro = os.path.join(REPO, "modules/aoi_2x2/aoi_2x2.kicad_pro")
+    open(os.path.join(d, f"{name}.kicad_pro"), "w").write(open(pro).read().replace('"aoi_2x2.kicad_pro"', f'"{name}.kicad_pro"'))
+    for f in ("sym-lib-table", "fp-lib-table"):
+        shutil.copy(os.path.join(REPO, f"modules/aoi_4x4/{f}"), d)
+
+
+def aoi32(outdir):
+    name = "aoi32"; d = os.path.join(outdir, name); project_files(d, name)
+    s = Sheet(name, "AOI 3x2 board: five AOI 3x2 gates, both output polarities")
+    signals, ports = [], {}
+    pos = [(80, 25), (205, 25), (330, 25), (80, 135), (205, 135)]
+    for g, (x, y) in enumerate(pos, 1):
+        ins = [[f"G{g}_A1", f"G{g}_A2"], [f"G{g}_B1", f"G{g}_B2"], [f"G{g}_C1", f"G{g}_C2"]]
+        s.gate(x, y, ins, f"G{g}_Y", f"G{g}_YN", title=f"Gate {g}:  G{g}_Y = A1*A2 + B1*B2 + C1*C2,  G{g}_YN = NOT G{g}_Y")
+        signals += [n for p in ins for n in p] + [f"G{g}_Y", f"G{g}_YN"]
+        ports[f"G{g}"] = {"inputs": [n for p in ins for n in p], "Y": f"G{g}_Y", "YN": f"G{g}_YN"}
+    pins = s.connector(30, 150, signals)
+    s.text("Edge connector: GND on A10/A11, VCC on B10/B11, signals from B12 upward, then A12 upward.\n"
+           "Unused gate inputs: tie a product's inputs high to use it, or one input low to disable it.", 330, 250)
+    s.write(os.path.join(d, f"{name}.kicad_sch"))
+    json.dump({"gates": ports, "pins": pins}, open(os.path.join(d, f"{name}.ports.json"), "w"), indent=1)
+
+
+def nand2(outdir):
+    name = "nand2"; d = os.path.join(outdir, name); project_files(d, name)
+    s = Sheet(name, "2-input gate board: ten AND2/NAND2 gates, both output polarities")
+    signals, ports = [], {}
+    pos = [(80 + 125 * c, 20 + 48 * r) for r in range(4) for c in range(3)][:10]
+    for g, (x, y) in enumerate(pos, 1):
+        ins = [[f"G{g}_A", f"G{g}_B"]]
+        s.gate(x, y, ins, f"G{g}_Y", f"G{g}_YN", title=f"Gate {g}:  G{g}_Y = A*B,  G{g}_YN = NOT G{g}_Y")
+        signals += ins[0] + [f"G{g}_Y", f"G{g}_YN"]
+        ports[f"G{g}"] = {"inputs": ins[0], "Y": f"G{g}_Y", "YN": f"G{g}_YN"}
+    pins = s.connector(30, 150, signals)
+    s.text("Edge connector: GND on A10/A11, VCC on B10/B11, signals from B12 upward, then A12 upward.\n"
+           "With both outputs and inverted inputs (from the drivers' other outputs) each gate is any of\n"
+           "AND, NAND, OR, NOR of two signals.", 330, 215)
+    s.write(os.path.join(d, f"{name}.kicad_sch"))
+    json.dump({"gates": ports, "pins": pins}, open(os.path.join(d, f"{name}.ports.json"), "w"), indent=1)
+
+
+def latch8(outdir):
+    name = "latch8"; d = os.path.join(outdir, name); project_files(d, name)
+    s = Sheet(name, "8-bit latch board: transparent while EN is high, S sets all bits", paper="A1")
+    signals, ports = [], {}
+    pos = [(80 + 125 * c, 20 + 140 * r) for r in range(2) for c in range(4)]
+    for b, (x, y) in enumerate(pos):
+        # Q = D*EN + Q*EN_N + D*Q + S   (hazard-free: the consensus term D*Q holds the value while EN changes)
+        ins = [[f"D{b}", "EN"], [f"Q{b}", "EN_N"], [f"D{b}", f"Q{b}"], ["S"]]
+        s.gate(x, y, ins, f"Q{b}", f"QN{b}", title=f"Bit {b}:  Q{b} = D{b}*EN + Q{b}*/EN + D{b}*Q{b} + S")
+        ports[f"B{b}"] = {"D": f"D{b}", "Q": f"Q{b}", "QN": f"QN{b}"}
+    # enable inverter: a one-input gate; its first-stage output is EN_N (its second-stage output is unused)
+    s.gate(80, 300, [["EN"]], "EN_BUF", "EN_N", title="Enable inverter: EN_N = NOT EN (EN_BUF unused)")
+    signals = [f"D{b}" for b in range(8)] + [f"Q{b}" for b in range(8)] + [f"QN{b}" for b in range(8)] + ["EN", "S"]
+    pins = s.connector(30, 150, signals)
+    s.text("Latch: Q follows D while EN = 1 and holds when EN = 0. S = 1 forces Q = 1 (all bits).\n"
+           "For a bit that resets to 0, connect the complement of the data to D and use QN as the output:\n"
+           "S then clears it. Every driver in this family has both output polarities, so this is free.\n"
+           "Edge connector: GND on A10/A11, VCC on B10/B11, signals from B12 upward, then A12 upward.", 205, 300)
+    s.write(os.path.join(d, f"{name}.kicad_sch"))
+    json.dump({"bits": ports, "pins": pins, "enable": "EN", "set": "S"}, open(os.path.join(d, f"{name}.ports.json"), "w"), indent=1)
+
+
+def alu_slice(outdir):
+    """The RTL AluBitSlice, one gate per term (see synth/build/Cpu.sv)."""
+    name = "alu_slice"; d = os.path.join(outdir, name); project_files(d, name)
+    s = Sheet(name, "ALU bit slice (RTL AluBitSlice): o_out = sum/logic/shift result, c_out = carry", paper="A1")
+    G = [  # (x, y, products, Y, YN, title)
+        (60, 20, [["a_in"]], None, "a_n_out", "a_n_out = NOT a_in"),
+        (60, 75, [["b_in"]], None, "b_n", "b_n = NOT b_in"),
+        (60, 130, [["inv_a_in", "a_n_out"], ["inv_a_in_n", "a_in"]], "a", "a_n", "a = a_in XOR inv_a_in"),
+        (60, 215, [["inv_b_in", "b_n"], ["inv_b_in_n", "b_in"]], "b", "b_n2", "b = b_in XOR inv_b_in"),
+        (210, 20, [["a", "b", "c_in", "nand_en"]], None, "onand", "onand = NOT (a b c_in nand_en)"),
+        (210, 75, [["a"], ["b"], ["c_in"], ["nor_en_n"]], None, "onor", "onor = NOT (a + b + c_in + nor_en_n)"),
+        (390, 20, [["onor"], ["a", "b", "onand", "and1_en"], ["a", "c_in", "onand"], ["b", "c_in", "onand"],
+                   ["rol_en", "a_prev_n"], ["ror_en", "a_next_n"]], None, "o_out",
+         "o_out = NOT (onor + a b onand and1_en + a c_in onand + b c_in onand + rol_en a_prev_n + ror_en a_next_n)"),
+        (570, 20, [["a", "b", "cout_0_n"], ["a", "c_in", "cout_0_n"], ["b", "c_in", "cout_0_n"], ["cout_1"]], "c_out", None,
+         "c_out = cout_0_n (a b + a c_in + b c_in) + cout_1"),
+    ]
+    for x, y, prods, yo, yno, title in G:
+        s.gate(x, y, prods, yo, yno, title=title)
+    signals = ["a_in", "b_in", "c_in", "inv_a_in", "inv_a_in_n", "inv_b_in", "inv_b_in_n", "nand_en", "nor_en_n", "and1_en",
+               "rol_en", "ror_en", "a_prev_n", "a_next_n", "cout_0_n", "cout_1", "a_n_out", "o_out", "c_out"]
+    pins = s.connector(25, 260, signals)
+    s.text("Built from the RTL module AluBitSlice (synth/build/Cpu.sv), one gate per term.\n"
+           "This replaces modules/alu/bit_logic, which implements a different function.\n"
+           "Edge connector: GND on A10/A11, VCC on B10/B11, signals from B12 upward.", 210, 230)
+    s.write(os.path.join(d, f"{name}.kicad_sch"))
+    json.dump({"pins": pins, "inputs": signals[:16], "outputs": signals[16:]}, open(os.path.join(d, f"{name}.ports.json"), "w"), indent=1)
+
+
+if __name__ == "__main__":
+    out = sys.argv[1]
+    aoi32(out); nand2(out); latch8(out); alu_slice(out)
+    print("done")
