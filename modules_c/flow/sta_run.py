@@ -113,6 +113,10 @@ for p in probes:
             t.append(f"report_checks -from [get_ports clk_n] -fall_to [get_ports {p}] -path_delay {mm} -format end")
         t.append(f'puts "PROBE {p} close_phase {mm}"')
         t.append(f"report_checks -from {phase_regs} -fall_to [get_ports {p}] -path_delay {mm} -format end")
+    for c in clocks:                    # when the enable opens: its rising edge through a clock port
+        if c != "clk":
+            t.append(f'puts "PROBE {p} open_{c} min"')
+            t.append(f"report_checks -from [get_ports {c}] -rise_to [get_ports {p}] -path_delay min -format end")
     t.append(f'puts "PROBE {p} settle max"')
     t.append(f"report_checks -from {phase_regs} -to [get_ports {p}] -path_delay max -format end")
 out = run("\n".join(t), "pass1")
@@ -134,6 +138,9 @@ for p, v in raw.items():
         gated[p] = True
         lat[p] = {"fall_max": v["close_clk_n_max"] - P, "fall_min": v["close_clk_n_min"] - P,
                   "settle": v.get("settle_max", float("nan"))}
+        opens = [v[k] for k in v if k.startswith("open_") and k.endswith("_min")]
+        if opens:
+            lat[p]["rise_min"] = min(opens)  # absolute, after the clk rise that starts the phase
     else:                               # not gated: closes when its decode falls after the phase change
         gated[p] = False
         lat[p] = {"fall_max": v.get("close_phase_max", 0.0), "fall_min": v.get("close_phase_min", 0.0)}
