@@ -152,16 +152,20 @@ for blk in out.split("PROBE ")[1:]:
 # closing time relative to the clk rising edge that ends the phase
 lat = {}
 gated = {}
+def early(v):                           # opened / closed through a first-half latch (measured above)
+    r = {}
+    for e in ("early_open", "early_close"):
+        for mm in ("max", "min"):
+            x = [v[k] for k in v if k.startswith(e + "_") and k.endswith("_" + mm)]
+            if x: r[f"{e}_{mm}"] = (max if mm == "max" else min)(x)
+    return r
 for p, v in raw.items():
     if "close_clk_n_max" in v:          # gated: closes when clk_n falls, just before the end of the period
         gated[p] = True
         lat[p] = {"fall_max": v["close_clk_n_max"] - P, "fall_min": v["close_clk_n_min"] - P,
                   "settle": v.get("settle_max", float("nan"))}
         opens = [v[k] for k in v if k.startswith("open_") and k.endswith("_min")]
-        for e in ("early_open", "early_close"):
-            for mm in ("max", "min"):
-                x = [v[k] for k in v if k.startswith(e + "_") and k.endswith("_" + mm)]
-                if x: lat[p][f"{e}_{mm}"] = (max if mm == "max" else min)(x)
+        lat[p].update(early(v))
         if "early_open_min" in lat[p]:
             opens.append(lat[p]["early_open_min"])
         if opens:
@@ -171,6 +175,10 @@ for p, v in raw.items():
         lat[p] = {"first_half": True, "fall_max": v["open_clk_max"], "fall_min": v["open_clk_min"],
                   "rise_min": v["open_clk_min"], "rise_max": v["open_clk_max"],
                   "close_max": v["close_clk_max"], "close_min": v["close_clk_min"]}
+    elif "early_close_max" in early(v):  # only through a first-half latch (l_pc): opens early in its phases and
+        gated[p] = "early"              # closes early in the next one; pass 2 times it on that closing
+        e = early(v)
+        lat[p] = dict(e, fall_max=e["early_close_max"], fall_min=e["early_close_min"], rise_min=e["early_open_min"])
     else:                               # not gated: closes when its decode falls after the phase change
         gated[p] = False
         lat[p] = {"fall_max": v.get("close_phase_max", 0.0), "fall_min": v.get("close_phase_min", 0.0)}
@@ -178,7 +186,9 @@ print("enable nets: closing (fall) time relative to the clk rise that ends the p
 if has_clk_n:
     print(f"  gated enables must have settled before clk_n rises at {src['clk_n']['rise']:.1f} ns")
 for p, v in sorted(lat.items(), key=lambda kv: -kv[1]["fall_max"]):
-    extra = (f"   decode settles {v['settle']:7.1f}, margin {src['clk_n']['rise'] - v['settle']:6.1f}" +
+    extra = (f"   only through a first-half latch: opens {v['early_open_min']:.1f}-{v['early_open_max']:.1f}, "
+             f"closes {v['early_close_min']:.1f}-{v['early_close_max']:.1f} into the next phase" if gated[p] == "early" else
+             f"   decode settles {v['settle']:7.1f}, margin {src['clk_n']['rise'] - v['settle']:6.1f}" +
              (f"; also opened early {v['early_open_max']:.1f}, closing {v['early_close_max']:.1f} into the next phase"
               if "early_open_max" in v else "") if gated[p]
              else f"   buffered clk: opens {v['rise_min']:.1f}-{v['rise_max']:.1f}, closes {v['close_min']:.1f}-{v['close_max']:.1f}"

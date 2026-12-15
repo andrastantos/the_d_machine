@@ -875,9 +875,6 @@ class Sequencer(Module):
         l_was_branch.input_port <<= is_branch
         l_was_branch.latch_port <<= gated(phase5)
 
-        # l_pc_ld: phase 1 below (early-decoded, open for the whole phase), and taken branches in phase 5 here
-        l_pc_ld_branch = gated(and_gate(phase5, is_branch))
-
         ld_target = and_gate(phase5, update_reg)
         self.l_sp_ld <<= gated(ld_target & opa_is_sp)
         self.l_r0_ld <<= gated(ld_target & opa_is_r0)
@@ -1024,14 +1021,21 @@ class Sequencer(Module):
             return {k: v for k, v in locals().items() if k.startswith("c_alu_")}
 
         ctl = alu_controls(*(next_phase_decoder.decode(i) for i in range(6)))
-        # l_pc loads the current instruction's address in phase 1. It has been in l_alu_result since the end of phase 0,
-        # and l_alu_result doesn't load in phase 1 or 2, so l_pc can be open for the whole of phase 1, letting a PC-relative
-        # operand address start computing at the start of the phase rather than when clk_n rises. The enable is a
-        # first-half latch like the ALU controls: one clean edge at the start of phases 1 and 2, no decode glitches.
-        # It closes at the start of phase 2, while l_alu_result is still closed. It must stay closed in phase 0 (the ALU
-        # computes the fetch address from the old l_pc and l_alu_result loads it: a transparent loop) and in phases 3-5
-        # (l_alu_result loads the instruction's results), except for a taken branch in phase 5 (gated with clk_n above).
-        self.l_pc_ld <<= or_gate(early(next_phase_decoder.decode(1)), l_pc_ld_branch)
+
+        # l_pc_ld: phase 1, and taken branches in phase 5. l_pc loads from l_alu_result in phase 1 (the current
+        # instruction's address, computed in phase 0) and, for a taken branch, in phase 5 (the target, computed in phase
+        # 4). l_alu_result doesn't load in phases 1, 2 and 5, so l_pc can be open for the whole of those phases: the ALU
+        # then computes from the new PC from the start of the phase (the operand address in phase 1, the next fetch
+        # address in phase 5) instead of from when clk_n rises. The enable is a first-half latch like the ALU controls:
+        # one clean edge at the start of the phase and at the start of the next, no decode glitches. It closes at the
+        # start of phases 2 and 0, while l_alu_result is still closed. l_pc must stay closed in phase 0 (the ALU
+        # computes the fetch address from the old l_pc and l_alu_result loads it: a transparent loop) and in phases 3
+        # and 4 (l_alu_result loads the instruction's results).
+        # is_branch only depends on the instruction and on exception, which changes in phases 0 and 2 (an access
+        # violation) or in the second half of phase 5 (a write to the MMU control or interrupt enable): it is stable
+        # from phase 4, when this latch's input settles, to the end of its open first half in phase 5.
+        self.l_pc_ld <<= early(or_gate(next_phase_decoder.decode(1), and_gate(next_phase_decoder.decode(5), is_branch)))
+
         self.alu_cmd_nor <<= early(ctl['c_alu_cmd_nor'])
         self.alu_cmd_nand <<= early(ctl['c_alu_cmd_nand'])
         self.alu_cmd_xor <<= early(ctl['c_alu_cmd_xor'])

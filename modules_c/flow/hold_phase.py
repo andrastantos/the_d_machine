@@ -125,15 +125,15 @@ def enable_phases(netv, funcs, phase_rst):
         for inst, en in latch_en.items():
             if half == 2 and get(en) in (1, X):
                 result.setdefault(en, set()).add(ph)
-            if half == 1 and get(en) == 1:
-                fh.setdefault(en, set()).add(ph)
+            if half == 1 and get(en) in (1, X):   # X: depends on the instruction (l_pc on a taken branch)
+                fh.setdefault(en, {}).setdefault(ph, get(en))
     EARLY_OPEN.clear()
     for en, ps in fh.items():
-        if len(ps) == 6:                # open in the first half of every phase (the phase register, early-decoded
-            FIRST_HALF.add(en)          # controls): they load in every phase
-            result[en] = set(range(6))
+        if len(ps) == 6 and all(v == 1 for v in ps.values()):
+            FIRST_HALF.add(en)          # open in the first half of every phase (the phase register, early-decoded
+            result[en] = set(range(6))  # controls): they load in every phase
         else:                           # opened from the start of these phases by a first-half latch (l_pc in phase
-            EARLY_OPEN[en] = ps         # 1), closing early in the next phase
+            EARLY_OPEN[en] = set(ps)    # 1, and in phase 5 on a taken branch), closing early in the next phase
             result.setdefault(en, set()).update(ps)
     return result, latch_en
 
