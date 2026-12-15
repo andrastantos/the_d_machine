@@ -169,9 +169,27 @@ def main():
     names = {en: f"en_{k}" for k, en in enumerate(sorted(set(en_net.values())))}      # same numbering as sta_run.py pass 2
     if SEL in groups:
         names[SEL] = names["clk"] + "s"
-    inst2grp = {i: en for en, insts in groups.items() for i in insts}
     phase_grp = latch_en["L_sequencer_phase_0"]
     master_grp = latch_en["L_sequencer_l_phase_next_output_port_0"]
+    # A group holding several registers is split into one group per register (same enable): data flowing from one of
+    # them through another in the same phase is a flow-through path, not the group reaching itself.
+    split_base = {}
+    def reg_of(i): return re.sub(r"_\d+$", "", i)
+    for en in list(groups):
+        regs = sorted({reg_of(i) for i in groups[en]})
+        if en in (SEL, phase_grp, master_grp) or len(regs) < 2: continue
+        for rg in regs:
+            g = f"{en}#{rg}"
+            groups[g] = [i for i in groups[en] if reg_of(i) == rg]
+            split_base[g] = en
+            names[g] = f"{names[en]}/{re.sub(r'^L_|_output_port$', '', rg)}"
+            phases[g] = phases.get(en, set())
+            if en in EARLY_OPEN: EARLY_OPEN[g] = EARLY_OPEN[en]
+            if en in bit2probe: bit2probe[g] = bit2probe[en]
+            if en in overrides: overrides[g] = overrides[en]
+        del groups[en]
+    def base_of(g): return split_base.get(g, g)
+    inst2grp = {i: en for en, insts in groups.items() for i in insts}
 
     # latest opening time of every enable, after the clk rise that starts the phase
     t1 = open(os.path.join(wd, "pass1.tcl")).read()
@@ -300,7 +318,7 @@ def main():
     # whether phase 3 follows phase 2. Phase 0 belongs to no class: it fetches the next instruction, and its early-
     # decoded controls come from the previous one.
     feats = [master_v[2][b] for b in sorted(master_v[2])]
-    feats += [vals[k][en] for k in range(1, 6) for en in sorted(groups) if en in vals[k] and en not in FIRST_HALF]
+    feats += [vals[k][en] for k in range(1, 6) for en in sorted({base_of(g) for g in groups}) if en in vals[k] and en not in FIRST_HALF]
     classes = [ALL]
     for d in feats:
         one_only, zero_only, both = d.one & ~d.zero & ALL, d.zero & ~d.one & ALL, d.one & d.zero & ALL
@@ -331,7 +349,7 @@ def main():
         ph = {}
         for g in groups:
             ph[g] = {k for k in phases.get(g, set()) if k in live and
-                     (k == 0 or g not in vals[k] or vals[k][g].one & mask)}
+                     (k == 0 or base_of(g) not in vals[k] or vals[k][base_of(g)].one & mask)}
             if g in overrides:
                 ph[g] = overrides[g] & live
         cls.append({"mask": mask, "pred": pred, "ph": ph, "name": f"c{ci}"})

@@ -182,6 +182,7 @@ def main():
     # hold, per destination group and source group, from the pass-2 constraints
     t = open(os.path.join(wd, "pass2.tcl")).read()
     t = t[:t.index('puts "WORST"')]
+    t0 = t
     pairs = []
     for dst in groups:
         for s_ in list(groups) + ["@inputs"]:
@@ -195,6 +196,42 @@ def main():
     r = subprocess.run([STA, "-no_init", "-exit", fn], capture_output=True, text=True).stdout
     open(os.path.join(wd, "hold_phase.log"), "w").write(r)
     rev = {v: k for k, v in names.items()}
+    # First-half latches, per phase a source opens in: during the first half of phase p the phase master holds p, so
+    # with it held at p, paths that the phase decode blocks drop out (an early-decoded control whose input only depends
+    # on a source in other phases). Not for the master itself as the source: it changes in the second half.
+    master_grp = latch_en["L_sequencer_l_phase_next_output_port_0"]
+    master_pins = {b: dict(re.findall(r"\.(\w+)\(([^)]*)\)", re.search(rf"LATCH L_sequencer_l_phase_next_output_port_{b} \((.*?)\);",
+                                                                       netv).group(1))) for b in range(3)}
+    phase_rst = phase_reset_value(sv)
+    mpol = {}
+    for bit in range(3):
+        d = dict(re.findall(r"\.(\w+)\(([^)]*)\)", re.search(rf"LATCH L_sequencer_phase_{bit} \((.*?)\);", netv).group(1)))["D"]
+        mpol[bit] = (1 - ((phase_rst >> bit) & 1)) ^ (1 if d == master_pins[bit].get("QN") else 0)
+    fh_arr = {}
+    for p in range(6):
+        ca, rep_ = [], ""
+        for bit in range(3):
+            b = ((p >> bit) & 1) ^ mpol[bit]
+            for pn, v in (("Q", b), ("QN", 1 - b)):
+                if pn in master_pins[bit]:
+                    ca.append(f"set_case_analysis {v} [get_pins L_sequencer_l_phase_next_output_port_{bit}/{pn}]")
+        for dst in groups:
+            if dst not in FIRST_HALF: continue
+            for s_ in groups:
+                if s_ in FIRST_HALF or s_ == master_grp or p not in phases.get(s_, set()): continue
+                rep_ += (f'puts "PAIR {names[dst]} {names[s_]}"\n'
+                         f"report_checks -path_delay min -from [get_cells {{{' '.join(groups[s_])}}}] "
+                         f"-to [get_pins {{{' '.join(i + '/D' for i in groups[dst])}}}] "
+                         f"-group_path_count 1000 -endpoint_path_count 1 -format end -digits 2\n")
+        if not rep_: continue
+        fn = os.path.join(wd, f"hold_phase_fh_{p}.tcl")
+        open(fn, "w").write(t0 + "\n".join(ca) + "\n" + rep_ + "exit\n")
+        r2 = subprocess.run([STA, "-no_init", "-exit", fn], capture_output=True, text=True).stdout
+        for blk in r2.split("PAIR ")[1:]:
+            head, body = blk.split("\n", 1)
+            dn, sn = head.split()
+            for ep, req, arr, slack in re.findall(r"^(\S+)/D \(LATCH\)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)", body, re.M):
+                fh_arr[(ep, rev[sn], p)] = (float(req), float(arr))
     rows = []
     for blk in r.split("PAIR ")[1:]:
         head, body = blk.split("\n", 1)
@@ -230,13 +267,20 @@ def main():
                     rows.append((chg - cl - hold_t, chg - cl - hold_t, ep, names[s_],
                                  f"opened early in phase {p}; source opens in phase {q} at {opening(s_):.0f}, destination closes at {cl:.0f} ns"))
             if dst in FIRST_HALF and s_ not in FIRST_HALF and any(p in ps for p in pd):
-                # a first-half latch must have closed before a source open in the second half of the same phase
-                # changes its data: source opening + min delay against destination closing + hold time
-                hold_t = req - pass2_latency(dst)
-                chg = opening(s_) + (arr - pass2_latency(s_))
-                cl = closing_first_half(dst)
-                rows.append((chg - cl - hold_t, chg - cl - hold_t, ep, names[s_],
-                             f"source opens at {opening(s_):.0f}, destination closes at {cl:.0f} ns"))
+                # a first-half latch must have closed before a source open in the same phase changes its data: source
+                # opening + min delay against destination closing + hold time (per phase, with the master held there)
+                for p in sorted(ps & pd) if s_ != master_grp else [None]:
+                    if p is None:
+                        rq, ar = req, arr
+                    elif (ep, s_, p) in fh_arr:
+                        rq, ar = fh_arr[(ep, s_, p)]
+                    else:
+                        continue                 # the phase decode blocks every path in phase p
+                    hold_t = rq - pass2_latency(dst)
+                    chg = opening(s_) + (ar - pass2_latency(s_))
+                    cl = closing_first_half(dst)
+                    rows.append((chg - cl - hold_t, chg - cl - hold_t, ep, names[s_],
+                                 f"source opens{'' if p is None else f' in phase {p}'} at {opening(s_):.0f}, destination closes at {cl:.0f} ns"))
     fails = [r_ for r_ in rows if r_[1] is not None and r_[1] < 0]
     false_ = [r_ for r_ in rows if r_[0] < 0 and (r_[1] is None or r_[1] >= 0)]
     out.append("")
