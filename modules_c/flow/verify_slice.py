@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""DC check of the ALU slice boards against rtl_slice.py: verify_slice.py BOARDDIR [N_random] (0 = all patterns)."""
+"""DC check of the slice boards against rtl_slice.py: verify_slice.py BOARDDIR [N_random [board ...]] (0 = all patterns)."""
 import sys, os, re, json, random, itertools
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -7,7 +7,7 @@ from boardsim import spice_body, run
 from rtl_slice import SLICE_MODEL, SLICE_PAIRS
 VCC = 3.3
 bdir = sys.argv[1]; N = int(sys.argv[2]) if len(sys.argv) > 2 else 1024
-for b in ("alu_slice_e", "alu_slice_o"):
+for b in (sys.argv[3:] or ("alu_slice_e", "alu_slice_o")):
     ports = json.load(open(f"{bdir}/{b}/{b}.ports.json"))
     ins, outs = ports["inputs"], ports["outputs"]
     dep = {q: p for p, q in SLICE_PAIRS[b]}                 # the _n half of each pair follows its partner

@@ -3,7 +3,7 @@
 Map Cpu.sv onto the option-C board cells with Yosys + ABC.
 
 usage: synth_c.py Cpu.sv tdm_c.lib OUTDIR
-  OUTDIR/wrappers.v   decoder / ALU slice / RS flop replacements (instantiate DEC38, ALU_SLICE, RSL)
+  OUTDIR/wrappers.v   decoder / ALU slice / RS flop / MMU adder replacements (DEC38, ALU_SLICE, RSL, ADD4, CMP7)
   OUTDIR/latch_map.v  techmap of Yosys latches onto LATCH
   OUTDIR/synth.ys     the script; OUTDIR/mapped.json the result; OUTDIR/yosys.log
 """
@@ -53,6 +53,16 @@ ports = re.findall(r"(input|output) logic (\w+)", m.group(1))
 w.append("module AluBitSlice (" + ", ".join(f"{d} {n}" for d, n in ports) + ");")
 w.append("  ALU_SLICE_E u0 (" + ", ".join(f".{n}({n})" for d, n in ports) + ");   // odd bits become ALU_SLICE_O in post.py")
 w += ["endmodule", "", "module RSFlop (input r, input s, output q);", "  RSL u0 (.S(s), .R(r), .Q(q));", "endmodule", ""]
+# MMU offset adder (4 bits per board) and limit compare: complements become inverters, which post.py folds into the
+# drivers' other outputs (the ALU slices' o_out_n, the MMU control latch's QN, the lower adder's co_n)
+if "module MmuAdd4" in src:
+    c = [f".a{i}(a_in[{i}]), .an{i}(~a_in[{i}]), .b{i}(b_in[{i}]), .s{i}(s_out[{i}])" for i in range(4)]
+    w += ["module MmuAdd4 (input [3:0] a_in, input [3:0] b_in, input en, input c_in, output [3:0] s_out, output c_out);",
+          "  ADD4 u0 (" + ", ".join(c) + ", .en(en), .ci(c_in), .ci_n(~c_in), .co(c_out));", "endmodule", ""]
+if "module MmuCmp7" in src:
+    c = [(f".a{i}(a_in[{i}]), .ln{i}(~l_in[{i}])" if i % 2 == 0 else f".an{i}(~a_in[{i}]), .l{i}(l_in[{i}])") for i in range(7)]
+    w += ["module MmuCmp7 (input [6:0] a_in, input [6:0] l_in, output over);",
+          "  CMP7 u0 (" + ", ".join(c) + ", .over(over));", "endmodule", ""]
 open(os.path.join(out, "wrappers.v"), "w").write("\n".join(w))
 
 open(os.path.join(out, "latch_map.v"), "w").write("""// Yosys latch primitives -> LATCH (one bit of the 8-bit latch board)

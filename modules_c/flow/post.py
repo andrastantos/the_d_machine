@@ -27,7 +27,8 @@ NAND_BOARD = {"AND2", "NAND2", "BUF", "INV"}
 # cells with complementary output pins
 DUAL = {"LATCH": {"Q": "QN", "QN": "Q"},
         "ALU_SLICE_E": {"o_out": "o_out_n", "o_out_n": "o_out", "c_out": "c_out_n", "c_out_n": "c_out"},
-        "ALU_SLICE_O": {"o_out": "o_out_n", "o_out_n": "o_out", "c_out": "c_out_n", "c_out_n": "c_out"}}
+        "ALU_SLICE_O": {"o_out": "o_out_n", "o_out_n": "o_out", "c_out": "c_out_n", "c_out_n": "c_out"},
+        "ADD4": {"co": "co_n", "co_n": "co"}, "CMP7": {"over": "over_n", "over_n": "over"}}
 SLICE_OUT = ["a_n_out", "o_out", "o_out_n", "c_out", "c_out_n"]
 
 def outpins(c):
@@ -210,6 +211,8 @@ def main(fn, out):
         "dec38": types["DEC38"],
         "alu_slice_e": types["ALU_SLICE_E"],
         "alu_slice_o": types["ALU_SLICE_O"],
+        "add4": types["ADD4"],
+        "cmp7": types["CMP7"],
     }
     rep = []
     rep.append("cell views after folding: " + ", ".join(f"{k} {v}" for k, v in sorted(types.items())))

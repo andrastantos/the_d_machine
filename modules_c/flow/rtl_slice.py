@@ -25,3 +25,36 @@ SLICE_MODEL = {"alu_slice_e": slice_e, "alu_slice_o": slice_o}
 # complementary input pairs: a realistic pattern keeps them complementary
 SLICE_PAIRS = {"alu_slice_e": [("inv_a_in", "inv_a_in_n"), ("inv_b_in", "inv_b_in_n")],
                "alu_slice_o": [("inv_a_in", "inv_a_in_n"), ("inv_b_in", "inv_b_in_n"), ("c_in", "c_in_n")]}
+
+# ---- MMU boards (gen_boards.py add4, cmp7) ----
+def add4(v):
+    """s = a + (b AND en) + ci over 4 bits; an_i and ci_n are taken as the board sees them (the carry gates of odd
+    bits use the inverted carry, the sum gates both polarities)."""
+    n = lambda x: 1 - x
+    r, c, cn = {}, v["ci"], v["ci_n"]
+    for i in range(4):
+        a, an = v[f"a{i}"], v[f"an{i}"]
+        og = v[f"b{i}"] & v["en"]; ogn = n(og)
+        p = (a & ogn) | (an & og); pn = n(p)
+        r[f"s{i}"] = n((p & c) | (pn & cn))
+        if i % 2 == 0:
+            fast = n((a & og) | (p & c)); c, cn = n(fast), fast          # cn (fast), c (slow)
+        else:
+            fast = n((an & ogn) | (p & cn)); c, cn = fast, n(fast)       # c (fast), cn (slow)
+    r["co"], r["co_n"] = c, cn
+    return r
+
+def cmp7(v):
+    n = lambda x: 1 - x
+    maj = lambda x, y, z: (x & y) | (x & z) | (y & z)
+    ccn = n(v["a0"] & v["ln0"])
+    cc = n(ccn)
+    for i in range(1, 7):
+        if i % 2:
+            cc = n(maj(v[f"an{i}"], v[f"l{i}"], ccn)); ccn = n(cc)
+        else:
+            ccn = n(maj(v[f"a{i}"], v[f"ln{i}"], cc)); cc = n(ccn)
+    return {"over": cc, "over_n": ccn}
+
+SLICE_MODEL.update({"add4": add4, "cmp7": cmp7})
+SLICE_PAIRS.update({"add4": [(f"a{i}", f"an{i}") for i in range(4)] + [("ci", "ci_n")], "cmp7": []})

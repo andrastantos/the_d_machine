@@ -5,7 +5,7 @@ PNP emitter-follower AND inputs (520 ohm), NPN emitter-follower OR (220/220 divi
 inverter with a 100 ohm pull-up (~OUT), NPN follower + second clamped inverter (OUT).
 
 usage: gen_boards.py OUTDIR
-writes OUTDIR/<board>/<board>.kicad_sch (+ .kicad_pro, lib tables) for aoi32, nand2, latch8 and alu_slice,
+writes OUTDIR/<board>/<board>.kicad_sch (+ .kicad_pro, lib tables) for aoi32, nand2, latch8, alu_slice, add4, cmp7,
 and OUTDIR/<board>/<board>.ports.json (signal names and edge-connector pins) for characterization.
 Symbols and instance templates are taken from modules/aoi_4x4. Every run makes new UUIDs.
 """
@@ -117,9 +117,11 @@ class Sheet:
 	)''')
 
     # ------------------------------------------------------------------------------------------
-    def gate(self, ox, oy, products, out, outn, title=None):
+    def gate(self, ox, oy, products, out, outn, title=None, second=True):
         """AOI gate block. products: list of lists of input net names (one PNP each).
-        out = OR of the products (second stage), outn = its complement (first stage)."""
+        out = OR of the products (second stage), outn = its complement (first stage).
+        second=False leaves the second stage (follower + inverter, 2 transistors) off: then out must be None."""
+        assert second or out is None
         PITCH, PNP_DX = 27.94, 20.32
         P = len(products); L = max(len(p) for p in products)
         mid = (P - 1) // 2
@@ -155,11 +157,13 @@ class Sheet:
         self.place(NPN, "2N3904", *o(17.78, 5.08)); self.gnd(*o(20.32, 10.16))
         self.place(D, "BAT54LT1G", *o(13.97, -5.08), rot=180)
         self.wire(o(10.16, 5.08), o(10.16, -5.08))
-        self.wire(o(17.78, -5.08), o(20.32, -5.08), o(25.4, -5.08), o(27.94, -5.08))
+        self.wire(o(17.78, -5.08), o(20.32, -5.08), o(25.4, -5.08), *([o(27.94, -5.08)] if second else []))
         self.place(R, "100", *o(20.32, -12.7)); self.vcc(*o(20.32, -15.24))
         self.wire(o(20.32, -10.16), o(20.32, -5.08), o(20.32, 0))
         if outn:
             self.wire(o(25.4, -5.08), o(25.4, -20.32)); self.label(outn, *o(25.4, -20.32), 90)
+        if not second:
+            return
         self.place(NPN, "2N3904", *o(33.02, -5.08)); self.vcc(*o(35.56, -10.16))
         self.place(R, "220", *o(35.56, 2.54)); self.place(R, "220", *o(35.56, 7.62)); self.gnd(*o(35.56, 10.16))
         self.wire(o(35.56, 5.08), o(38.1, 5.08), o(40.64, 5.08))
@@ -365,8 +369,86 @@ def alu_slice(outdir, variant):
     json.dump({"pins": pins, "inputs": ins, "outputs": outs}, open(os.path.join(d, f"{name}.ports.json"), "w"), indent=1)
 
 
+ADD4_PINS = ([f"a{i}" for i in range(4)] + [f"an{i}" for i in range(4)] + [f"b{i}" for i in range(4)] + ["en", "ci", "ci_n"],
+             [f"s{i}" for i in range(4)] + ["co", "co_n"])
+
+def add4(outdir):
+    """4-bit adder s = a + (b AND en) + ci for the MMU offset (physical page = logical page + offset).
+
+    Per bit: og = b en (both polarities), p = a XOR og (both), a carry gate and a sum gate. The carry alternates
+    polarity like the ALU slices so it always leaves through a fast first stage: even bits take the true carry and
+    give ~(a og + p c), odd bits take the inverted one and give ~(~a ~og + p ~c) = the true carry. Each carry gate
+    also has its second stage, the other polarity, for the next bit's sum s = ~(p c + ~p ~c) (first stage only).
+    a and an (= NOT a) come from the ALU slice's two outputs; ci, ci_n: carry in and its complement;
+    co: fast carry out, co_n its slow complement."""
+    name = "add4"; d = os.path.join(outdir, name); project_files(d, name)
+    s = Sheet(name, "4-bit adder for the MMU offset: s = a + (b AND en) + ci, carry alternating polarity", paper="A1")
+    c = {0: "ci"}; cn = {0: "ci_n"}
+    for i in range(4):
+        x = 80 + 140 * i
+        s.gate(x, 20, [[f"b{i}", "en"]], f"og{i}", f"ogn{i}", title=f"og{i} = b{i} en,  ogn{i} = NOT og{i}")
+        s.gate(x, 100, [[f"a{i}", f"ogn{i}"], [f"an{i}", f"og{i}"]], f"p{i}", f"pn{i}",
+               title=f"p{i} = a{i} XOR og{i},  pn{i} = NOT p{i}")
+        last = i == 3
+        if i % 2 == 0:                  # true carry in, fast inverted carry out
+            fast, slow = f"cn{i + 1}", f"c{i + 1}"
+            s.gate(x, 190, [[f"a{i}", f"og{i}"], [f"p{i}", c[i]]], slow, fast,
+                   title=f"{fast} (fast) = NOT (a{i} og{i} + p{i} {c[i]}),  {slow} = NOT {fast}")
+        else:                           # inverted carry in, fast true carry out
+            fast, slow = ("co", "co_n") if last else (f"c{i + 1}", f"cn{i + 1}")
+            s.gate(x, 190, [[f"an{i}", f"ogn{i}"], [f"p{i}", cn[i]]], slow, fast,
+                   title=f"{fast} (fast) = NOT (an{i} ogn{i} + p{i} {cn[i]}),  {slow} = NOT {fast}")
+        if i % 2 == 0: cn[i + 1], c[i + 1] = fast, slow
+        else: c[i + 1], cn[i + 1] = fast, slow
+        s.gate(x, 280, [[f"p{i}", c[i]], [f"pn{i}", cn[i]]], None, f"s{i}", second=False,
+               title=f"s{i} = NOT (p{i} {c[i]} + pn{i} {cn[i]}) = p{i} XOR {c[i]}")
+    ins, outs = ADD4_PINS
+    pins = s.connector(25, 300, ins + outs)
+    s.text("MMU offset adder, 4 bits (two boards for bits 9-15; the second board's bit 3 is unused).\n"
+           "a, an: logical address bits from the ALU slice (o_out, o_out_n); b: offset, en: MMU enable;\n"
+           "ci/ci_n: carry in (true, complement), co (fast)/co_n: carry out. Bits 0 and 2 take the true carry,\n"
+           "bits 1 and 3 the inverted one, so the carry always passes one fast first stage per bit.\n"
+           "Edge connector: GND on A10/A11, VCC on B10/B11, signals from B12 upward.", 220, 370)
+    s.write(os.path.join(d, f"{name}.kicad_sch"))
+    json.dump({"pins": pins, "inputs": ins, "outputs": outs}, open(os.path.join(d, f"{name}.ports.json"), "w"), indent=1)
+
+
+CMP7_PINS = ([f"a{i}" if i % 2 == 0 else f"an{i}" for i in range(7)] + [f"ln{i}" if i % 2 == 0 else f"l{i}" for i in range(7)],
+             ["over", "over_n"])
+
+def cmp7(outdir):
+    """7-bit compare for the MMU limit: over = carry out of a + NOT l (= a > l), a ripple of majority gates.
+
+    Bit 0: ~(a0 ln0). Even bits: ~maj(a, ln, cc) from the true carry; odd bits: ~maj(an, l, ccn) from the
+    inverted one, which is the true carry (the majority is self-dual). So the inputs alternate polarity too:
+    a/ln on even bits, an/l on odd bits (the other outputs of their drivers). Only the last gate has its second
+    stage: over_n (fast) and over."""
+    name = "cmp7"; d = os.path.join(outdir, name); project_files(d, name)
+    s = Sheet(name, "7-bit limit compare for the MMU: over = a > l, carry chain alternating polarity", paper="A1")
+    pos = [(80 + 140 * (i % 4), 30 + 130 * (i // 4)) for i in range(7)]
+    for i, (x, y) in enumerate(pos):
+        if i == 0:
+            s.gate(x, y, [["a0", "ln0"]], None, "ccn1", second=False, title="ccn1 = NOT (a0 ln0)")
+        elif i % 2:
+            s.gate(x, y, [[f"an{i}", f"l{i}"], [f"an{i}", f"ccn{i}"], [f"l{i}", f"ccn{i}"]], None, f"cc{i + 1}",
+                   second=False, title=f"cc{i + 1} = NOT maj(an{i}, l{i}, ccn{i}) = maj(a{i}, ln{i}, cc{i})")
+        else:
+            last = i == 6
+            o = "over_n" if last else f"ccn{i + 1}"
+            s.gate(x, y, [[f"a{i}", f"ln{i}"], [f"a{i}", f"cc{i}"], [f"ln{i}", f"cc{i}"]], "over" if last else None, o,
+                   second=last, title=f"{o} = NOT maj(a{i}, ln{i}, cc{i})" + (",  over = NOT over_n" if last else ""))
+    ins, outs = CMP7_PINS
+    pins = s.connector(25, 300, ins + outs)
+    s.text("MMU limit compare: over = 1 when the logical page a (address bits 15:9) is above the limit l.\n"
+           "Inputs alternate polarity with the carry: a0 ln0, an1 l1, a2 ln2, ... (ln = NOT l, an = NOT a).\n"
+           "Edge connector: GND on A10/A11, VCC on B10/B11, signals from B12 upward.", 220, 330)
+    s.write(os.path.join(d, f"{name}.kicad_sch"))
+    json.dump({"pins": pins, "inputs": ins, "outputs": outs}, open(os.path.join(d, f"{name}.ports.json"), "w"), indent=1)
+
+
 BOARDS = {"aoi32": aoi32, "nand2": nand2, "latch8": latch8,
-          "alu_slice_e": lambda o: alu_slice(o, "e"), "alu_slice_o": lambda o: alu_slice(o, "o")}
+          "alu_slice_e": lambda o: alu_slice(o, "e"), "alu_slice_o": lambda o: alu_slice(o, "o"),
+          "add4": add4, "cmp7": cmp7}
 
 if __name__ == "__main__":
     out = sys.argv[1]

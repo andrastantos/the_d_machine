@@ -1087,6 +1087,41 @@ class Sequencer(Module):
         self.fetch_intdis <<= l_intdis.output_port
 
 
+class MmuAdd4(Module):
+    """4 bits of the MMU offset adder: s_out = a_in + (b_in AND en) + c_in. One board (modules_c add4): a ripple
+    carry, so each bit follows its ALU result bit with one carry stage instead of waiting for all of them."""
+    a_in = Input(Unsigned(4))
+    b_in = Input(Unsigned(4))
+    en = Input(logic)
+    c_in = Input(logic)
+    s_out = Output(Unsigned(4))
+    c_out = Output(logic)
+
+    def body(self):
+        c = self.c_in
+        s = []
+        for i in range(4):
+            og = self.b_in[i] & self.en
+            p = self.a_in[i] ^ og
+            s.append(p ^ c)
+            c = (self.a_in[i] & og) | (p & c)
+        self.s_out <<= concat(s[3], s[2], s[1], s[0])
+        self.c_out <<= c
+
+class MmuCmp7(Module):
+    """The MMU limit compare: over = carry out of a_in + NOT l_in, i.e. a_in > l_in. One board (modules_c cmp7):
+    a ripple of majority gates alongside the ALU's carry chain."""
+    a_in = Input(Unsigned(7))
+    l_in = Input(Unsigned(7))
+    over = Output(logic)
+
+    def body(self):
+        c = self.a_in[0] & ~self.l_in[0]
+        for i in range(1, 7):
+            a, ln = self.a_in[i], ~self.l_in[i]
+            c = (a & ln) | (a & c) | (ln & c)
+        self.over <<= c
+
 class Mmu(Module):
     clk = ClkPort()
     clk_n = Input(logic) # see Sequencer
@@ -1138,10 +1173,23 @@ class Mmu(Module):
         mmu_en = or_gate(and_gate(fetch_mmu_active, self.fetch_req), and_gate(mmu_active, self.operand_req))
 
         self.physical_addr[8:0] <<= self.logical_addr[8:0]
-        self.physical_addr[15:9] <<= (self.logical_addr[15:9] + and_gate(mmu_offset, repeat(mmu_en, 7)))[6:0]
-        mmu_limit_check = Wire(Unsigned(8))
-        mmu_limit_check <<= (self.logical_addr[15:9] + not_gate(mmu_limit))[7:0] # We don't set carry_in to 1, so limit is inclusive
-        page_over_limit = mmu_limit_check[7] # Carry out of page + ~limit: set if the logical page is above the limit
+        # physical page = logical page + offset (when the MMU is enabled): two 4-bit adder boards, the top bit unused
+        add_lo = MmuAdd4()
+        add_lo.a_in <<= self.logical_addr[12:9]
+        add_lo.b_in <<= mmu_offset[3:0]
+        add_lo.en <<= mmu_en
+        add_lo.c_in <<= 0
+        add_hi = MmuAdd4()
+        add_hi.a_in <<= concat(0, self.logical_addr[15:13])
+        add_hi.b_in <<= concat(0, mmu_offset[6:4])
+        add_hi.en <<= mmu_en
+        add_hi.c_in <<= add_lo.c_out
+        self.physical_addr[15:9] <<= concat(add_hi.s_out[2:0], add_lo.s_out)
+        # Carry out of page + ~limit (no carry in, so the limit is inclusive): set if the logical page is above the limit
+        limit_cmp = MmuCmp7()
+        limit_cmp.a_in <<= self.logical_addr[15:9]
+        limit_cmp.l_in <<= mmu_limit
+        page_over_limit = limit_cmp.over
         # The limit check is done one phase early, in phase 5 (next PC) and phase 1 (operand address), and latched. This way it's
         # stable by the time the bus cycle starts in phase 0 or 2, and the sequencer can leave the read strobe off from the start:
         # a read of core memory that's started and cut short would destroy the word without writing it back. Phase 5 and 0, as

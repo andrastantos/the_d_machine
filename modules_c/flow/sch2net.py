@@ -101,9 +101,17 @@ for name, ps in named.items():
 cnt = defaultdict(int)
 for ref, lib, val, pins in comps:
     for p in pins.values(): cnt[f(p)] += 1
+# unnamed nets: a hash of the root point names them, which stays stable as the schematic is edited elsewhere;
+# on a collision (two nets, one name) the later one gets the next free number
+anon = {}
+for r in sorted({f(p) for _, _, _, pins in comps for p in pins.values()}):
+    if r in netname or cnt[r] < 2: continue
+    k = abs(hash(r)) % 10000
+    while f"N{k}" in anon.values(): k += 1
+    anon[r] = f"N{k}"
 for ref, lib, val, pins in sorted(comps, key=lambda c: c[0]):
     if ref.startswith("#"): continue
     def nn(p):
         r = f(p)
-        return netname.get(r) or (f"N{abs(hash(r)) % 10000}" if cnt[r] > 1 else "NC")
+        return netname.get(r) or anon.get(r, "NC")
     print(ref, lib, val, " ".join(f"{k}:{nn(p)}" for k, p in sorted(pins.items())))

@@ -4,7 +4,8 @@ Characterize the option-C boards with ngspice: timing arcs (delay, output slew) 
 input pin capacitances, latch setup/hold. Writes <outdir>/char.json.
 
 usage: charlib.py BOARDDIR [only-board ...]      (CHAR_TEMP=C sets the temperature, default 25)
-  BOARDDIR/<board>/<board>.net.txt (sch2net.py) and .ports.json for aoi32, nand2, latch8, alu_slice, dec38.
+  BOARDDIR/<board>/<board>.net.txt (sch2net.py) and .ports.json for aoi32, nand2, latch8, alu_slice, dec38,
+  add4, cmp7.
   Pin capacitances: "caps" is the charge a full 0 <-> VCC input swing draws (what loads a driver),
   "caps_ss" the small-signal value at 1 MHz (much larger on a conducting PNP; not used).
 """
@@ -324,6 +325,8 @@ if __name__ == "__main__":
         "latch8": lambda: char_latch(bdir),
         "alu_slice_e": lambda: char_slice(bdir, "alu_slice_e"),
         "alu_slice_o": lambda: char_slice(bdir, "alu_slice_o"),
+        "add4": lambda: char_slice(bdir, "add4"),
+        "cmp7": lambda: char_slice(bdir, "cmp7"),
     }
     for k, f in jobs.items():
         if only and k not in only: continue
