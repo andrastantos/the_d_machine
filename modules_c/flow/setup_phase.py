@@ -2,7 +2,9 @@
 """
 Phase-aware setup check on top of the two-pass STA (sta_run.py).
 
-usage: setup_phase.py LIB WORKDIR
+usage: setup_phase.py LIB WORKDIR [--paths]
+  PHASES="en_probe_1=0,2,5;..." overrides the phases in which an enable group loads (what-if, e.g. moving a load).
+  --paths prints the worst path of every failing register and phase, gate by gate.
 
 Pass 2 of sta_run.py treats every latch as a flip-flop that launches and captures at the end of its phase, so every
 latch-to-latch path gets exactly one period. Knowing in which phases each latch group is enabled (from hold_phase.py),
@@ -55,9 +57,25 @@ def lib_functions_dr(lib):
                                                        sorted(set(re.findall(r"[A-Za-z_]\w*", expr))))
     return funcs
 
-def constant_nets(netv, funcs, phase_rst, ph, inst_cells):
+def latch_pins(netv, cell):
+    return dict(re.findall(r"\.(\w+)\(([^)]*)\)", re.search(rf"LATCH {cell} \((.*?)\);", netv).group(1)))
+
+def master_polarity(netv, phase_rst):
+    """per bit of the phase master (l_phase_next): 1 if its latch stores the bit inverted. Found from which output
+    the phase register bit takes, and how that one is stored."""
+    pol = {}
+    for bit in range(3):
+        m = latch_pins(netv, f"L_sequencer_l_phase_next_output_port_{bit}")
+        d = latch_pins(netv, f"L_sequencer_phase_{bit}")["D"]
+        slave_inv = 1 - ((phase_rst >> bit) & 1)
+        pol[bit] = slave_inv ^ (1 if d == m.get("QN") else 0)
+    return pol
+
+def constant_nets(netv, funcs, phase_rst, ph, inst_cells, master=None, mpol=None, seed=None):
     """nets that are constant in phase ph (second half: clk low, clk_n and clk_2 high) for every instruction word,
-    with every other latch and RS flop output unknown. Returns net -> (0 or 1, driving pin)."""
+    with every other latch and RS flop output unknown. ph None: the phase register unknown; master: the value of the
+    phase master (else unknown); seed: net -> 0/1 for other latch outputs known to be constant.
+    Returns (net -> (0 or 1, driving pin), all values)."""
     W = 1 << len(inst_cells)
     ALL = (1 << W) - 1
     def var(i):                         # bit pattern of instruction bit i over all words
@@ -71,10 +89,18 @@ def constant_nets(netv, funcs, phase_rst, ph, inst_cells):
     c0, c1, X = DR(0, ALL), DR(ALL, 0), DR(ALL, ALL)
     val = {"1'b0": c0, "1'b1": c1, "clk": c0, "clk_n": c1, "clk_2": c1, "rst": c0}
     for bit in range(3):
-        b = ((ph >> bit) & 1) ^ (1 - ((phase_rst >> bit) & 1))
-        pins = dict(re.findall(r"\.(\w+)\(([^)]*)\)", re.search(rf"LATCH L_sequencer_phase_{bit} \((.*?)\);", netv).group(1)))
-        if "Q" in pins: val[pins["Q"]] = c1 if b else c0
-        if "QN" in pins: val[pins["QN"]] = c0 if b else c1
+        if ph is not None:
+            b = ((ph >> bit) & 1) ^ (1 - ((phase_rst >> bit) & 1))
+            pins = latch_pins(netv, f"L_sequencer_phase_{bit}")
+            if "Q" in pins: val[pins["Q"]] = c1 if b else c0
+            if "QN" in pins: val[pins["QN"]] = c0 if b else c1
+        if master is not None:
+            b = ((master >> bit) & 1) ^ mpol[bit]
+            pins = latch_pins(netv, f"L_sequencer_l_phase_next_output_port_{bit}")
+            if "Q" in pins: val[pins["Q"]] = c1 if b else c0
+            if "QN" in pins: val[pins["QN"]] = c0 if b else c1
+    for n, b in (seed or {}).items():
+        val[n] = b if isinstance(b, DR) else (c1 if b else c0)
     for i, cell in enumerate(inst_cells):
         pins = dict(re.findall(r"\.(\w+)\(([^)]*)\)", re.search(rf"LATCH {cell} \((.*?)\);", netv).group(1)))
         v = var(i)
@@ -99,7 +125,7 @@ def constant_nets(netv, funcs, phase_rst, ph, inst_cells):
     for n, v in val.items():
         if n in driver and (v.one == 0 or v.zero == 0):
             res[n] = (1 if v.zero == 0 else 0, driver[n])
-    return res
+    return res, val
 
 def phases_back(k, ps):
     """smallest n >= 1 such that the phase n steps before phase k (along some phase sequence) is in ps"""
@@ -117,17 +143,34 @@ def main():
     sv = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "synth", "build", "Cpu.sv")
     phase_rst = phase_reset_value(sv)
     phases, latch_en = enable_phases(netv, lib_functions(lib), phase_rst)
+    en_net = dict(latch_en)
+    # Latches enabled by clk other than the phase register (e.g. early-decoded controls) load in the first half of a
+    # phase from latches that were open in the second half of the previous one: a group of their own.
+    SEL = "clk:sel"
+    for i, en in list(latch_en.items()):
+        if en == "clk" and not i.startswith("L_sequencer_phase_"):
+            latch_en[i] = SEL
+    if SEL in latch_en.values():
+        phases[SEL] = set(range(6))
     lat = json.load(open(os.path.join(wd, "en_latency.json")))
     probes = json.load(open(os.path.join(wd, "en_probes.json")))
+    for item in filter(None, os.environ.get("PHASES", "").split(";")):
+        p, ph = item.split("=")
+        net = f"n{probes[p]}" if p in probes else p
+        phases[net] = {int(x) for x in ph.split(",")}
+        print(f"  what-if: {p} loads in phases {sorted(phases[net])}")
     src = json.load(open(os.path.join(wd, "clk_source.json")))
     P = src["clk"]["period"]
     bit2probe = {f"n{b}": p for p, b in probes.items()}
     groups = {}
     for inst, en in latch_en.items():
         groups.setdefault(en, []).append(inst)
-    names = {en: f"en_{k}" for k, en in enumerate(sorted(groups))}      # same numbering as sta_run.py pass 2
+    names = {en: f"en_{k}" for k, en in enumerate(sorted(set(en_net.values())))}      # same numbering as sta_run.py pass 2
+    if SEL in groups:
+        names[SEL] = names["clk"] + "s"
     inst2grp = {i: en for en, insts in groups.items() for i in insts}
     phase_grp = latch_en["L_sequencer_phase_0"]
+    master_grp = latch_en["L_sequencer_l_phase_next_output_port_0"]
 
     # latest opening time of every enable, after the clk rise that starts the phase
     t1 = open(os.path.join(wd, "pass1.tcl")).read()
@@ -146,6 +189,7 @@ def main():
         if m:
             open_max[p] = max(open_max.get(p, -INF), float(m.group(1)))
     def opening(en):
+        if en == SEL: return 0.0
         p = bit2probe.get(en, en)
         if p == "clk": return 0.0
         if p in src: return src[p]["rise"]
@@ -153,6 +197,7 @@ def main():
         print(f"  note: no opening time for {names[en]} ({p}); assuming it opens when clk_n rises")
         return src["clk_n"]["rise"]
     def closing(en):                    # latest closing time, after the clk rise that ends the phase
+        if en == SEL: return 0.0          # pass 2 times it as a flop on the clk rise
         p = bit2probe.get(en, en)
         if p == "clk": return 0.0
         if p in src: return src[p]["fall"] - P
@@ -161,7 +206,7 @@ def main():
     # path delays per phase: (dest endpoint, source group) -> (required, delay from the source's closing edge)
     base = open(os.path.join(wd, "pass2.tcl")).read()
     base = base[:base.index('puts "WORST"')]
-    cut = [f"disconnect_pin {en} {i}/EN" for i, en in latch_en.items()]
+    cut = [f"disconnect_pin {en} {i}/EN" for i, en in en_net.items()]
     m = re.search(r"link_design \S+\n", base)
     base = base[:m.end()] + "\n".join(cut) + "\n" + base[m.end():]
     q_pins = {}
@@ -191,6 +236,7 @@ def main():
     flat = parse(r)
     per_phase = {}
     funcs_dr = lib_functions_dr(lib)
+    mpol = master_polarity(netv, phase_rst)
     inst_cells = sorted((i for i in latch_en if re.match(r"L_data_path_inst_\d+$", i)), key=lambda i: int(i.rsplit("_", 1)[1]))
     for k in range(6):
         ca = []
@@ -198,9 +244,37 @@ def main():
             b = ((k >> bit) & 1) ^ (1 - ((phase_rst >> bit) & 1))
             for pn in pns:
                 ca.append(f"set_case_analysis {b if pn == 'Q' else 1 - b} [get_pins L_sequencer_phase_{bit}/{pn}]")
-        consts = constant_nets(netv, funcs_dr, phase_rst, k, inst_cells)
-        ca += [f"set_case_analysis {v} [get_pins {drv}]" for n, (v, drv) in sorted(consts.items())
-               if not drv.startswith("L_")]
+        # first-half latches (early decode) hold, in phase k, what their D was with the phase master at k: constant
+        # if that is constant for every instruction word (phase register unknown, to cover their open window)
+        _, sv = constant_nets(netv, funcs_dr, phase_rst, None, inst_cells, master=k, mpol=mpol)
+        seed, sel_ca = {}, []
+        for i in groups.get(SEL, []):
+            pins = latch_pins(netv, i)
+            v = sv.get(pins["D"])
+            if v is None or (v.one and v.zero): continue
+            b = 1 if v.zero == 0 else 0
+            for pn, vv in (("Q", b), ("QN", 1 - b)):
+                if pn in pins:
+                    seed[pins[pn]] = vv
+                    sel_ca.append(f"set_case_analysis {vv} [get_pins {i}/{pn}]")
+        # the phase master in the second half of phase k holds what its D computes in phase k (the next phase, which
+        # after phase 2 depends on the instruction): seed it with that; its switching is timed from pass 2 below
+        _, v1 = constant_nets(netv, funcs_dr, phase_rst, k, inst_cells, seed=seed)
+        for bit in range(3):
+            pins = latch_pins(netv, f"L_sequencer_l_phase_next_output_port_{bit}")
+            d = v1.get(pins["D"])
+            if d is None: continue
+            if "Q" in pins: seed[pins["Q"]] = d
+            if "QN" in pins: seed[pins["QN"]] = ~d
+            if not (d.one and d.zero):
+                b = 1 if d.zero == 0 else 0
+                ca.append(f"set_case_analysis {b} [get_pins L_sequencer_l_phase_next_output_port_{bit}/Q]")
+                if "QN" in pins:
+                    ca.append(f"set_case_analysis {1 - b} [get_pins L_sequencer_l_phase_next_output_port_{bit}/QN]")
+        consts, _ = constant_nets(netv, funcs_dr, phase_rst, k, inst_cells, seed=seed)
+        ca += sel_ca + [f"set_case_analysis {v} [get_pins {drv}]" for n, (v, drv) in sorted(consts.items())
+                        if not drv.startswith("L_")]
+        print(f"  phase {k}: {len(sel_ca) // 2} early-decoded latches constant")
         print(f"  phase {k}: {len(consts)} nets constant for every instruction")
         r = run(base + "\n".join(ca) + "\n" + reports([g for g in groups if g != phase_grp]),
                 os.path.join(wd, f"setup_phase_{k}.tcl"))
@@ -209,6 +283,9 @@ def main():
     req = {ep: rq for (ep, _), (rq, _) in flat.items()}
 
     # arrival at every endpoint in every phase in which its latch is enabled
+    def close_abs(g):                   # latest closing in the frame of the phase it is open in
+        if g == SEL: return src["clk"]["fall"]
+        return P + lat_src[g]
     memo, busy, loops = {}, set(), []
     def d_arrival(g, k):                # latest data arrival at any D of group g in phase k, and its source chain
         key = (g, k)
@@ -226,17 +303,39 @@ def main():
         return best
     ep_memo = {}
     def arrival(ep, k):
+        """latest data arrival at ep while its latch is open in phase k, after the clk rise that starts phase k"""
+        if inst2grp[ep] != SEL:
+            return arrival_core(ep, k)
         if (ep, k) in ep_memo: return ep_memo[(ep, k)]
+        best = (-INF, [])
+        for j in PRED[k]:               # a first-half latch takes what was computed in the previous phase
+            a, chain = arrival_core(ep, j)
+            if a - P > best[0]: best = (a - P, chain)
+        ep_memo[(ep, k)] = best
+        return best
+    def arrival_core(ep, k):
+        if ("c", ep, k) in ep_memo: return ep_memo[("c", ep, k)]
         best = (-INF, [])
         for (e, s_), (rq, arr) in flat.items():          # phase register and inputs: as in pass 2
             if e == ep and s_ in (phase_grp, "@inputs") and arr > best[0]:
                 best = (arr, [names.get(s_, s_)])
+            if e == ep and s_ == master_grp:             # the phase master switching when it opens
+                da, chain = d_arrival(master_grp, k)
+                da = min(da, close_abs(master_grp))
+                a = max(opening(master_grp), da) + arr - lat_src[master_grp]
+                if a > best[0]: best = (a, [names[master_grp] + "^"] + (chain if da > opening(master_grp) else []))
+            if e == ep and s_ == SEL:                    # early-decoded controls switching at the start of the phase
+                da, chain = d_arrival(SEL, k)
+                da = min(da, close_abs(SEL))
+                a = max(0.0, da) + arr
+                if a > best[0]: best = (a, [names[SEL] + "^"] + (chain if da > 0 else []))
         for (e, s_), (rq, arr) in per_phase[k].items():
             if e != ep: continue
             delay = arr - lat_src[s_]
             ps = phases.get(s_, set())
             if k in ps:                                  # open in the same phase: flow-through
                 da, chain = d_arrival(s_, k)
+                da = min(da, close_abs(s_))              # later than its closing: that latch fails, reported there
                 start = max(opening(s_), da)
                 a = (start + delay, [f"{names[s_]}*"] + (chain if da > opening(s_) else []))
             else:
@@ -244,15 +343,24 @@ def main():
                 if n is None: continue
                 a = (lat_src[s_] - (n - 1) * P + delay, [f"{names[s_]}-{n}"])
             if a[0] > best[0]: best = a
-        ep_memo[(ep, k)] = best
+        ep_memo[("c", ep, k)] = best
         return best
 
     out = ["Phase-aware setup at period %.0f ns: worst slack per register and phase (pass 2 in brackets)." % P,
-           "Source chain: en_X-n = loaded n phases earlier, en_X* = open in the same phase (flow-through).", ""]
+           "Source chain: en_X-n = loaded n phases earlier, en_X* = open in the same phase (flow-through),",
+           "en_0s^ = early-decoded ALU controls switching at the start of the phase, en_1^ = the phase master switching.", ""]
     rows = []
+    clk_fall = src["clk"]["fall"]
+    sel_rows = []
     for ep in endpoints:
         g = inst2grp[ep]
         if g == phase_grp: continue
+        if g == SEL:                    # settles by the clk rise: a flop; until clk falls: flows through, still works
+            for k in range(6):
+                a, chain = arrival(ep, k)
+                if a == -INF: continue
+                sel_rows.append((req[ep] - P - a, req[ep] - P + clk_fall - a, ep, k, chain))
+            continue
         p2 = min(rq - arr for (e, s_), (rq, arr) in flat.items() if e == ep)
         for k in sorted(phases.get(g, [])):
             a, chain = arrival(ep, k)
@@ -272,14 +380,40 @@ def main():
         if slack > 150: continue
         out.append(f"{rg:40s} {k:5d} {slack:7.1f}  ({p2reg[rg]:6.1f})  {' <- '.join(chain)}")
     out.append(f"(registers and phases with more than 150 ns of slack not shown)")
+    if sel_rows:
+        out.append("")
+        out.append("Latches on clk (first half of the phase), fed from the previous phase: margin before the clk rise")
+        out.append("(negative: the latch passes its data through late), and before clk falls (negative: fails):")
+        worst_sel = {}
+        for s1, s2, ep, k, chain in sel_rows:
+            if ep not in worst_sel or s1 < worst_sel[ep][0]: worst_sel[ep] = (s1, s2, k, chain)
+        for ep, (s1, s2, k, chain) in sorted(worst_sel.items(), key=lambda kv: kv[1][0])[:12]:
+            out.append(f"  {ep:40s} phase {k}  {s1:7.1f} {s2:7.1f}  {' <- '.join(chain)}")
     if loops:
         out.append("")
         out.append("Flow-through loops (a latch reaching itself through latches open in the same phase):")
         for g, k in sorted(set(loops)):
-            out.append(f"  {names[g]} in phase {k}")
+            out.append(f"  {names.get(g, g)} in phase {k}")
     ws = min(r_[0] for r_ in rows)
     out.append("")
     out.append(f"Worst phase-aware setup slack: {ws:.1f} ns (pass 2: {min(p2reg.values()):.1f} ns)")
+    if "--paths" in sys.argv:
+        out.append("")
+        for (rg, k), (slack, ep, p2, chain) in sorted(worst.items(), key=lambda kv: kv[1][0]):
+            if slack >= 0: continue
+            sg = rev.get(chain[0].rstrip("*").split("-")[0], chain[0]) if chain else None
+            if sg is None: continue
+            frm = "[all_inputs]" if sg == "@inputs" else f"[get_cells {{{' '.join(groups[sg])}}}]"
+            t = open(os.path.join(wd, f"setup_phase_{k}.tcl")).read()
+            t = t[:t.index('puts "FROM')] if sg != phase_grp else open(os.path.join(wd, "setup_phase_p2.tcl")).read().split('puts "FROM')[0]
+            t += f"report_checks -path_delay max -from {frm} -to [get_pins {ep}/D] -digits 1\n"
+            r = run(t, os.path.join(wd, "setup_phase_path.tcl"))
+            body = r[r.find("Startpoint"):r.find("data arrival time")]
+            out.append(f"== {rg} in phase {k}: slack {slack:.1f}, chain {' <- '.join(chain)}")
+            for line in body.splitlines():
+                f_ = line.split()
+                if len(f_) >= 4 and re.match(r"[-\d.]+$", f_[0]) and re.match(r"[-\d.]+$", f_[1]) and f_[2] in "^v":
+                    out.append(f"     {f_[1]:>7s} {f_[0]:>6s}  {f_[3]} {' '.join(f_[4:])}")
     txt = "\n".join(out)
     open(os.path.join(wd, "setup_phase.txt"), "w").write(txt + "\n")
     print(txt)

@@ -882,43 +882,6 @@ class Sequencer(Module):
         self.l_r0_ld <<= gated(ld_target & opa_is_r0)
         self.l_r1_ld <<= gated(ld_target & opa_is_r1)
 
-        # Let's figure out what the ALU should do and on what for each cycle
-        self.alu_cmd_nor   <<= and_gate(phase4, inst_is_INST_AND)
-        self.alu_cmd_nand  <<= and_gate(phase4, inst_is_INST_OR)
-        self.alu_cmd_xor   <<= and_gate(phase4, inst_is_INST_XOR)
-        self.alu_cmd_ror   <<= and_gate(phase4, inst_is_INST_ROR)
-        self.alu_cmd_rol   <<= and_gate(phase4, inst_is_INST_ROL)
-        self.alu_cmd_add   <<= not_gate(or_gate(
-            self.alu_cmd_nor,
-            self.alu_cmd_nand,
-            self.alu_cmd_xor,
-            self.alu_cmd_ror,
-            self.alu_cmd_rol,
-        ))
-
-        self.alu_inv_a <<= and_gate(phase4, or_gate(
-            inst_is_INST_OR,
-            inst_is_INST_AND,
-            inst_is_INST_ISUB,
-        ))
-        self.alu_inv_b <<= and_gate(phase4, or_gate(
-            inst_is_INST_OR,
-            inst_is_INST_AND,
-            inst_is_INST_SUB,
-            inst_is_predicate
-        ))
-        self.alu_c_in <<= or_gate(
-            and_gate(phase0, ~l_was_branch.output_port),
-            and_gate(phase4, or_gate(
-                inst_is_INST_AND,
-                inst_is_INST_SUB,
-                inst_is_INST_ISUB,
-                inst_is_predicate,
-                and_gate(inst_is_INST_SWAP, opa_is_pc, not_gate(l_int_cycle.output_port))
-            )),
-            and_gate(phase5, ~is_branch)
-        )
-
         opb_base_decode = OneHotDecode()
         inst_field_opb_base = self.inst_field_opb[OPB_BASE_SIZE+OPB_BASE_OFS-1:OPB_BASE_OFS]
         opb_base_decode.input_port <<= inst_field_opb_base
@@ -975,35 +938,111 @@ class Sequencer(Module):
         #    ),
         #)
 
-        alu_a_select = SelectOne(
-            phase0, AluASelect.pc,   # increment PC or do nothing (i.e. adding 0)
-            phase1, opb_base,   # compute opb offset
-            phase2, opb_base,   # compute opb offset
-            phase3, AluASelect.l_bus_d, # skip-cycle for SWAP only
-            phase4, opa_select, # execute instruction
-            phase5, AluASelect.pc,   # increment PC or do nothing (i.e. adding 0)
-        )
-
-        alu_a_decode = OneHotDecode()
-        alu_a_decode.input_port <<= alu_a_select
-        self.alu_a_select_pc       <<= alu_a_decode.decode(AluASelect.pc)
-        self.alu_a_select_sp       <<= alu_a_decode.decode(AluASelect.sp)
-        self.alu_a_select_r0       <<= alu_a_decode.decode(AluASelect.r0)
-        self.alu_a_select_r1       <<= alu_a_decode.decode(AluASelect.r1)
-        self.alu_a_select_zero     <<= alu_a_decode.decode(AluASelect.zero)
-        self.alu_a_select_int_stat <<= alu_a_decode.decode(AluASelect.int_stat)
-        self.alu_a_select_l_bus_d  <<= alu_a_decode.decode(AluASelect.l_bus_d)
-
-
         alu_b_is_zero_for_exec = or_gate(inst_is_INST_SWAP, and_gate(inst_is_INST_MOV, self.inst_field_d))
         alu_b_is_ref_for_exec = not_gate(alu_b_is_zero_for_exec)
         alu_b_is_mem_ref_for_exec = and_gate(alu_b_is_ref_for_exec, self.opb_is_mem_ref)
         alu_b_is_imm_ref_for_exec = and_gate(alu_b_is_ref_for_exec, opb_is_imm_ref)
 
-        self.alu_b_select_immed <<= or_gate(phase1, phase2)
-        self.alu_b_select_one <<= and_gate(l_skip.output_port, or_gate(phase0, phase5))
-        self.alu_b_select_l_bus_d <<= and_gate(phase4, alu_b_is_mem_ref_for_exec)
-        self.alu_b_select_l_bus_a <<= and_gate(phase4, alu_b_is_imm_ref_for_exec)
+
+        # Let's figure out what the ALU should do and on what for each cycle.
+        #
+        # The ALU controls are decoded from the *next* phase (the phase master, l_phase_next) during the second half of
+        # the previous phase, and held in latches that are open while clk is high, i.e. in the first half of the phase
+        # they are for. Their inputs come from latches that only change while clk_n is high (the phase master, l_inst,
+        # l_skip, ...), so the pair acts as a master-slave flop: the controls change once, at the start of the phase,
+        # instead of rippling through the phase decode and the select decoders after the phase changes.
+        next_phase_decoder = OneHotDecode()
+        next_phase_decoder.input_port <<= l_phase_next.output_port
+        def early(sig):
+            l = HighLatch()
+            l.latch_port <<= self.clk
+            l.input_port <<= sig
+            return l.output_port
+
+        def alu_controls(phase0, phase1, phase2, phase3, phase4, phase5):
+            c_alu_cmd_nor   = and_gate(phase4, inst_is_INST_AND)
+            c_alu_cmd_nand  = and_gate(phase4, inst_is_INST_OR)
+            c_alu_cmd_xor   = and_gate(phase4, inst_is_INST_XOR)
+            c_alu_cmd_ror   = and_gate(phase4, inst_is_INST_ROR)
+            c_alu_cmd_rol   = and_gate(phase4, inst_is_INST_ROL)
+            c_alu_cmd_add   = not_gate(or_gate(
+                c_alu_cmd_nor,
+                c_alu_cmd_nand,
+                c_alu_cmd_xor,
+                c_alu_cmd_ror,
+                c_alu_cmd_rol,
+            ))
+
+            c_alu_inv_a = and_gate(phase4, or_gate(
+                inst_is_INST_OR,
+                inst_is_INST_AND,
+                inst_is_INST_ISUB,
+            ))
+            c_alu_inv_b = and_gate(phase4, or_gate(
+                inst_is_INST_OR,
+                inst_is_INST_AND,
+                inst_is_INST_SUB,
+                inst_is_predicate
+            ))
+            c_alu_c_in = or_gate(
+                and_gate(phase0, ~l_was_branch.output_port),
+                and_gate(phase4, or_gate(
+                    inst_is_INST_AND,
+                    inst_is_INST_SUB,
+                    inst_is_INST_ISUB,
+                    inst_is_predicate,
+                    and_gate(inst_is_INST_SWAP, opa_is_pc, not_gate(l_int_cycle.output_port))
+                )),
+                and_gate(phase5, ~is_branch)
+            )
+
+            alu_a_select = SelectOne(
+                phase0, AluASelect.pc,   # increment PC or do nothing (i.e. adding 0)
+                phase1, opb_base,   # compute opb offset
+                phase2, opb_base,   # compute opb offset
+                phase3, AluASelect.l_bus_d, # skip-cycle for SWAP only
+                phase4, opa_select, # execute instruction
+                phase5, AluASelect.pc,   # increment PC or do nothing (i.e. adding 0)
+            )
+
+            alu_a_decode = OneHotDecode()
+            alu_a_decode.input_port <<= alu_a_select
+            c_alu_a_select_pc       = alu_a_decode.decode(AluASelect.pc)
+            c_alu_a_select_sp       = alu_a_decode.decode(AluASelect.sp)
+            c_alu_a_select_r0       = alu_a_decode.decode(AluASelect.r0)
+            c_alu_a_select_r1       = alu_a_decode.decode(AluASelect.r1)
+            c_alu_a_select_zero     = alu_a_decode.decode(AluASelect.zero)
+            c_alu_a_select_int_stat = alu_a_decode.decode(AluASelect.int_stat)
+            c_alu_a_select_l_bus_d  = alu_a_decode.decode(AluASelect.l_bus_d)
+
+
+            c_alu_b_select_immed = or_gate(phase1, phase2)
+            c_alu_b_select_one = and_gate(l_skip.output_port, or_gate(phase0, phase5))
+            c_alu_b_select_l_bus_d = and_gate(phase4, alu_b_is_mem_ref_for_exec)
+            c_alu_b_select_l_bus_a = and_gate(phase4, alu_b_is_imm_ref_for_exec)
+            return {k: v for k, v in locals().items() if k.startswith("c_alu_")}
+
+        ctl = alu_controls(*(next_phase_decoder.decode(i) for i in range(6)))
+        self.alu_cmd_nor <<= early(ctl['c_alu_cmd_nor'])
+        self.alu_cmd_nand <<= early(ctl['c_alu_cmd_nand'])
+        self.alu_cmd_xor <<= early(ctl['c_alu_cmd_xor'])
+        self.alu_cmd_ror <<= early(ctl['c_alu_cmd_ror'])
+        self.alu_cmd_rol <<= early(ctl['c_alu_cmd_rol'])
+        self.alu_cmd_add <<= early(ctl['c_alu_cmd_add'])
+        self.alu_inv_a <<= early(ctl['c_alu_inv_a'])
+        self.alu_inv_b <<= early(ctl['c_alu_inv_b'])
+        self.alu_c_in <<= early(ctl['c_alu_c_in'])
+        self.alu_a_select_pc <<= early(ctl['c_alu_a_select_pc'])
+        self.alu_a_select_sp <<= early(ctl['c_alu_a_select_sp'])
+        self.alu_a_select_r0 <<= early(ctl['c_alu_a_select_r0'])
+        self.alu_a_select_r1 <<= early(ctl['c_alu_a_select_r1'])
+        self.alu_a_select_zero <<= early(ctl['c_alu_a_select_zero'])
+        self.alu_a_select_int_stat <<= early(ctl['c_alu_a_select_int_stat'])
+        self.alu_a_select_l_bus_d <<= early(ctl['c_alu_a_select_l_bus_d'])
+        self.alu_b_select_immed <<= early(ctl['c_alu_b_select_immed'])
+        self.alu_b_select_one <<= early(ctl['c_alu_b_select_one'])
+        self.alu_b_select_l_bus_d <<= early(ctl['c_alu_b_select_l_bus_d'])
+        self.alu_b_select_l_bus_a <<= early(ctl['c_alu_b_select_l_bus_a'])
 
         raw_condition_match = SelectOne(
             inst_is_INST_EQ, (self.alu_z_out),
