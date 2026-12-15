@@ -73,17 +73,17 @@ def enable_phases(netv, funcs, phase_rst):
         if m:
             phase_q[int(m.group(1))] = (pins.get("Q"), pins.get("QN"))
     assert sorted(phase_q) == [0, 1, 2], phase_q
-    result = {}
-    FIRST_HALF.clear()
-    for ph, half in [(ph, h) for ph in range(6) for h in (2, 1)]:
-        if half == 2:                   # second half of the phase
-            val = {"1'b0": 0, "1'b1": 1, "clk": 0, "clk_sel": 0, "clk_n": 1, "clk_2": 1, "rst": 0}
-        else:                           # first half: latches on clk (directly or through a buffer)
-            val = {"1'b0": 0, "1'b1": 1, "clk": 1, "clk_sel": 1, "clk_n": 0, "clk_2": 0, "rst": 0}
-        for bit, (q, qn) in phase_q.items():
-            b = ((ph >> bit) & 1) ^ (1 - ((phase_rst >> bit) & 1))     # stored inverted if it resets to 0
-            if q: val[q] = b
-            if qn: val[qn] = 1 - b
+    pins_of = {inst: pins for typ, inst, pins in insts if typ == "LATCH"}
+    # the phase master (l_phase_next): how each bit is stored, from which output the phase register takes
+    mpol = {}
+    for bit in range(3):
+        m = pins_of[f"L_sequencer_l_phase_next_output_port_{bit}"]
+        d = pins_of[f"L_sequencer_phase_{bit}"]["D"]
+        mpol[bit] = (1 - ((phase_rst >> bit) & 1)) ^ (1 if d == m.get("QN") else 0)
+    # first-half latches (on clk or clk_sel) other than the phase register: open from the start of phase k, with the
+    # phase master holding k, then closed for the rest of it; they hold what their D computes with the master at k
+    sel = [inst for inst, en in latch_en.items() if en in ("clk", "clk_sel") and not inst.startswith("L_sequencer_phase_")]
+    def settle(val):
         get = lambda n: val.get(n, X)
         for _ in range(100):
             changed = False
@@ -100,17 +100,46 @@ def enable_phases(netv, funcs, phase_rst):
                         changed = True
             if not changed:
                 break
+        return get
+    def setq(val, pins, b):
+        if pins.get("Q"): val[pins["Q"]] = b
+        if pins.get("QN"): val[pins["QN"]] = X if b == X else 1 - b
+    result, fh = {}, {}
+    FIRST_HALF.clear()
+    for ph, half in [(ph, h) for ph in range(6) for h in (2, 1)]:
+        if half == 2:                   # second half of the phase
+            val = {"1'b0": 0, "1'b1": 1, "clk": 0, "clk_sel": 0, "clk_n": 1, "clk_2": 1, "rst": 0}
+        else:                           # first half: latches on clk (directly or through a buffer)
+            val = {"1'b0": 0, "1'b1": 1, "clk": 1, "clk_sel": 1, "clk_n": 0, "clk_2": 0, "rst": 0}
+        for bit, (q, qn) in phase_q.items():
+            b = ((ph >> bit) & 1) ^ (1 - ((phase_rst >> bit) & 1))     # stored inverted if it resets to 0
+            if q: val[q] = b
+            if qn: val[qn] = 1 - b
+        pre = dict(val, clk=1, clk_sel=1, clk_n=0, clk_2=0)
+        for bit in range(3):
+            setq(pre, pins_of[f"L_sequencer_l_phase_next_output_port_{bit}"], ((ph >> bit) & 1) ^ mpol[bit])
+        g = settle(pre)
+        for inst in sel:
+            setq(val, pins_of[inst], g(pins_of[inst]["D"]))
+        get = settle(val)
         for inst, en in latch_en.items():
             if half == 2 and get(en) in (1, X):
                 result.setdefault(en, set()).add(ph)
             if half == 1 and get(en) == 1:
-                FIRST_HALF.add(en)
-    for en in FIRST_HALF:               # open in the first half of every phase (the phase register, early-decoded
-        result[en] = set(range(6))      # controls): they load in every phase
+                fh.setdefault(en, set()).add(ph)
+    EARLY_OPEN.clear()
+    for en, ps in fh.items():
+        if len(ps) == 6:                # open in the first half of every phase (the phase register, early-decoded
+            FIRST_HALF.add(en)          # controls): they load in every phase
+            result[en] = set(range(6))
+        else:                           # opened from the start of these phases by a first-half latch (l_pc in phase
+            EARLY_OPEN[en] = ps         # 1), closing early in the next phase
+            result.setdefault(en, set()).update(ps)
     return result, latch_en
 
 FIRST_HALF_CLOCKS = {"clk", "clk_sel"}  # clock ports whose latches load in the first half (see sta_run.py)
 FIRST_HALF = set()                      # enable nets open in the first half of every phase (set by enable_phases)
+EARLY_OPEN = {}                         # enable net -> phases from whose start it is open, through a first-half latch
 
 def main():
     lib, wd = sys.argv[1], sys.argv[2]
@@ -189,6 +218,17 @@ def main():
                 continue
             sh, why = min(shifts)
             rows.append((slack, slack + sh, ep, names[s_], why))
+            p_ = bit2probe.get(dst, dst)
+            for p in EARLY_OPEN.get(dst, ()):
+                # opened early in phase p, it closes after the start of the next phase: a source that changes in
+                # that phase must not reach it before then
+                for q in NEXT[p]:
+                    if q not in ps: continue
+                    hold_t = req - pass2_latency(dst)
+                    chg = opening(s_) + (arr - pass2_latency(s_))
+                    cl = lat[p_]["early_close_max"]
+                    rows.append((chg - cl - hold_t, chg - cl - hold_t, ep, names[s_],
+                                 f"opened early in phase {p}; source opens in phase {q} at {opening(s_):.0f}, destination closes at {cl:.0f} ns"))
             if dst in FIRST_HALF and s_ not in FIRST_HALF and any(p in ps for p in pd):
                 # a first-half latch must have closed before a source open in the second half of the same phase
                 # changes its data: source opening + min delay against destination closing + hold time

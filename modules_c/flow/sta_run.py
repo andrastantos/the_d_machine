@@ -101,8 +101,13 @@ t = [f"read_liberty {lib}", f"read_verilog {wd}/cpu_c_probe.v", "link_design Cpu
 # on the clk_n path.
 probe_v = open(os.path.join(wd, "cpu_c_probe.v")).read()
 cut = []
+first_half, first_half_q = [], []       # latches on a first-half clock port (no loops through them), their outputs
 for inst, pins in re.findall(r"^\s*LATCH (\S+) \((.*?)\);", probe_v, re.M):
-    if not inst.startswith("L_sequencer_phase_"):
+    en = re.search(r'[.]EN[(]([^)]*)[)]', pins).group(1)
+    if en in FIRST_HALF_CLOCKS and not inst.startswith("L_sequencer_phase_"):
+        first_half_q += [f"{inst}/{q}" for q in ("Q", "QN") if f".{q}(" in pins]
+        first_half.append(inst)
+    elif not inst.startswith("L_sequencer_phase_"):
         cut.append(f"disconnect_pin {re.search(r'[.]EN[(]([^)]*)[)]', pins).group(1)} {inst}/EN")
 for inst, pins in re.findall(r"^\s*RSL (\S+) \((.*?)\);", probe_v, re.M):
     for pin in ("R", "S"):
@@ -125,6 +130,12 @@ for p in probes:
         if c != "clk":
             t.append(f'puts "PROBE {p} open_{c} min"')
             t.append(f"report_checks -from [get_ports {c}] -rise_to [get_ports {p}] -path_delay min -format end")
+    if first_half_q:                    # opened from the start of a phase through a first-half latch, and closed at
+        for mm in ("max", "min"):       # the start of the next (l_pc in phase 1); the latches start the path
+            for e, d in (("early_open", "rise"), ("early_close", "fall")):
+                t.append(f'puts "PROBE {p} {e}_sel {mm}"')
+                t.append(f"report_checks -from [get_cells {{{' '.join(first_half)}}}] "
+                         f"-{d}_to [get_ports {p}] -path_delay {mm} -format end")
     t.append(f'puts "PROBE {p} settle max"')
     t.append(f"report_checks -from {phase_regs} -to [get_ports {p}] -path_delay max -format end")
 out = run("\n".join(t), "pass1")
@@ -147,6 +158,12 @@ for p, v in raw.items():
         lat[p] = {"fall_max": v["close_clk_n_max"] - P, "fall_min": v["close_clk_n_min"] - P,
                   "settle": v.get("settle_max", float("nan"))}
         opens = [v[k] for k in v if k.startswith("open_") and k.endswith("_min")]
+        for e in ("early_open", "early_close"):
+            for mm in ("max", "min"):
+                x = [v[k] for k in v if k.startswith(e + "_") and k.endswith("_" + mm)]
+                if x: lat[p][f"{e}_{mm}"] = (max if mm == "max" else min)(x)
+        if "early_open_min" in lat[p]:
+            opens.append(lat[p]["early_open_min"])
         if opens:
             lat[p]["rise_min"] = min(opens)  # absolute, after the clk rise that starts the phase
     elif "close_clk_max" in v:          # buffered clk: a first-half latch, timed like the phase register as a flop
@@ -161,7 +178,9 @@ print("enable nets: closing (fall) time relative to the clk rise that ends the p
 if has_clk_n:
     print(f"  gated enables must have settled before clk_n rises at {src['clk_n']['rise']:.1f} ns")
 for p, v in sorted(lat.items(), key=lambda kv: -kv[1]["fall_max"]):
-    extra = (f"   decode settles {v['settle']:7.1f}, margin {src['clk_n']['rise'] - v['settle']:6.1f}" if gated[p]
+    extra = (f"   decode settles {v['settle']:7.1f}, margin {src['clk_n']['rise'] - v['settle']:6.1f}" +
+             (f"; also opened early {v['early_open_max']:.1f}, closing {v['early_close_max']:.1f} into the next phase"
+              if "early_open_max" in v else "") if gated[p]
              else f"   buffered clk: opens {v['rise_min']:.1f}-{v['rise_max']:.1f}, closes {v['close_min']:.1f}-{v['close_max']:.1f}"
              if gated[p] is None else "   NOT gated by clk_n")
     print(f"  {p:14s} {v['fall_min']:7.1f} {v['fall_max']:7.1f}{extra}")
