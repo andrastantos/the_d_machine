@@ -207,13 +207,14 @@ class Lib:
             for i in range(4):
                 og = f"(b{i} & en)"
                 p = f"((a{i} & !{og}) | (an{i} & {og}))"
-                funcs[f"s{i}"] = f"!(({p} & {c}) | (!{p} & {cn}))"
+                funcs[f"sn{i}"] = f"!(({p} & {cn}) | (!{p} & {c}))"
+                funcs[f"s{i}"] = f"!({funcs[f'sn{i}']})"
                 if i % 2 == 0:
                     fast = f"!((a{i} & {og}) | ({p} & {c}))"; c, cn = f"!({fast})", fast
                 else:
                     fast = f"!((an{i} & !{og}) | ({p} & {cn}))"; c, cn = fast, f"!({fast})"
             funcs["co"], funcs["co_n"] = c, cn
-            comment = "MMU offset adder board add4: s = a + (b AND en) + ci, 4 bits; an = NOT a, ci_n = NOT ci"
+            comment = "MMU offset adder board add4: s = a + (b AND en) + ci, 4 bits (sn = NOT s); an = NOT a, ci_n = NOT ci"
         else:
             maj = lambda u, v, w: f"(({u} & {v}) | ({u} & {w}) | ({v} & {w}))"
             cc = "(a0 & ln0)"

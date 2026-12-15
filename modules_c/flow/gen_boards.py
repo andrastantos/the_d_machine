@@ -370,7 +370,7 @@ def alu_slice(outdir, variant):
 
 
 ADD4_PINS = ([f"a{i}" for i in range(4)] + [f"an{i}" for i in range(4)] + [f"b{i}" for i in range(4)] + ["en", "ci", "ci_n"],
-             [f"s{i}" for i in range(4)] + ["co", "co_n"])
+             [f"s{i}" for i in range(4)] + [f"sn{i}" for i in range(4)] + ["co", "co_n"])
 
 def add4(outdir):
     """4-bit adder s = a + (b AND en) + ci for the MMU offset (physical page = logical page + offset).
@@ -378,7 +378,8 @@ def add4(outdir):
     Per bit: og = b en (both polarities), p = a XOR og (both), a carry gate and a sum gate. The carry alternates
     polarity like the ALU slices so it always leaves through a fast first stage: even bits take the true carry and
     give ~(a og + p c), odd bits take the inverted one and give ~(~a ~og + p ~c) = the true carry. Each carry gate
-    also has its second stage, the other polarity, for the next bit's sum s = ~(p c + ~p ~c) (first stage only).
+    also has its second stage, the other polarity, for the next bit's sum: sn = ~(p ~c + ~p c) = NOT s from the
+    fast first stage, s from the second.
     a and an (= NOT a) come from the ALU slice's two outputs; ci, ci_n: carry in and its complement;
     co: fast carry out, co_n its slow complement."""
     name = "add4"; d = os.path.join(outdir, name); project_files(d, name)
@@ -400,13 +401,14 @@ def add4(outdir):
                    title=f"{fast} (fast) = NOT (an{i} ogn{i} + p{i} {cn[i]}),  {slow} = NOT {fast}")
         if i % 2 == 0: cn[i + 1], c[i + 1] = fast, slow
         else: c[i + 1], cn[i + 1] = fast, slow
-        s.gate(x, 280, [[f"p{i}", c[i]], [f"pn{i}", cn[i]]], None, f"s{i}", second=False,
-               title=f"s{i} = NOT (p{i} {c[i]} + pn{i} {cn[i]}) = p{i} XOR {c[i]}")
+        s.gate(x, 280, [[f"p{i}", cn[i]], [f"pn{i}", c[i]]], f"s{i}", f"sn{i}",
+               title=f"sn{i} (fast) = NOT (p{i} {cn[i]} + pn{i} {c[i]}) = NOT (p{i} XOR {c[i]}),  s{i} = NOT sn{i}")
     ins, outs = ADD4_PINS
     pins = s.connector(25, 300, ins + outs)
     s.text("MMU offset adder, 4 bits (two boards for bits 9-15; the second board's bit 3 is unused).\n"
            "a, an: logical address bits from the ALU slice (o_out, o_out_n); b: offset, en: MMU enable;\n"
-           "ci/ci_n: carry in (true, complement), co (fast)/co_n: carry out. Bits 0 and 2 take the true carry,\n"
+           "ci/ci_n: carry in (true, complement), co (fast)/co_n: carry out; sn (fast) and s: sum, both polarities.\n"
+           "Bits 0 and 2 take the true carry, "
            "bits 1 and 3 the inverted one, so the carry always passes one fast first stage per bit.\n"
            "Edge connector: GND on A10/A11, VCC on B10/B11, signals from B12 upward.", 220, 370)
     s.write(os.path.join(d, f"{name}.kicad_sch"))

@@ -36,7 +36,7 @@ def add4(v):
         a, an = v[f"a{i}"], v[f"an{i}"]
         og = v[f"b{i}"] & v["en"]; ogn = n(og)
         p = (a & ogn) | (an & og); pn = n(p)
-        r[f"s{i}"] = n((p & c) | (pn & cn))
+        r[f"sn{i}"] = n((p & cn) | (pn & c)); r[f"s{i}"] = n(r[f"sn{i}"])
         if i % 2 == 0:
             fast = n((a & og) | (p & c)); c, cn = n(fast), fast          # cn (fast), c (slow)
         else:

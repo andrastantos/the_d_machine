@@ -28,7 +28,7 @@ NAND_BOARD = {"AND2", "NAND2", "BUF", "INV"}
 DUAL = {"LATCH": {"Q": "QN", "QN": "Q"},
         "ALU_SLICE_E": {"o_out": "o_out_n", "o_out_n": "o_out", "c_out": "c_out_n", "c_out_n": "c_out"},
         "ALU_SLICE_O": {"o_out": "o_out_n", "o_out_n": "o_out", "c_out": "c_out_n", "c_out_n": "c_out"},
-        "ADD4": {"co": "co_n", "co_n": "co"}, "CMP7": {"over": "over_n", "over_n": "over"}}
+        "ADD4": {"co": "co_n", "co_n": "co", **{f"{x}{i}": f"{y}{i}" for i in range(4) for x, y in (("s", "sn"), ("sn", "s"))}}, "CMP7": {"over": "over_n", "over_n": "over"}}
 SLICE_OUT = ["a_n_out", "o_out", "o_out_n", "c_out", "c_out_n"]
 
 def outpins(c):
