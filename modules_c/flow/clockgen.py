@@ -15,13 +15,13 @@ Per output and load the JSON holds, in ns: the 50 % rising and falling edge time
 import os, sys, json, subprocess
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from asc2net import convert
-from boardsim import WORK
+from boardsim import WORK, TEMP as SIM_TEMP
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 ASC = os.path.join(REPO, "circuit_sims", "bjt", "clock_gen.asc")
 MODELS = os.path.join(HERE, "models.lib")
-VCC, TEMP = 3.3, 25
+VCC, TEMP = 3.3, SIM_TEMP
 F_XTAL = 8e6
 LOADS = [0, 30, 100, 300]           # pF on every sys_clk output
 OSC = {"Q6", "Q7", "Q8", "Q9", "D2", "D13", "R5", "R6", "R7", "R8", "R12", "R48", "R49", "R50", "R52", "R53",

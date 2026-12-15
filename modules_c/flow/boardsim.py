@@ -3,6 +3,7 @@ import re, os, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODELS = os.path.join(HERE, "models.lib")      # 2N3904 / 2N3906 / BAT54 from spice_models/, cleaned up for ngspice
+TEMP = float(os.environ.get("CHAR_TEMP", "25"))   # simulation temperature, C
 WORK = os.environ.get("CHAR_TMP", os.path.join(tempfile.gettempdir(), "tdm_char"))   # scratch .cir / .dat files
 os.makedirs(WORK, exist_ok=True)
 
@@ -29,7 +30,8 @@ def spice_body(netfile, prefix=""):
             out.append(f"{prefix}{ref} {p['1']} {p['3']} BAT54")
     return out
 
-def run(lines, temp=25, name="bs"):
+def run(lines, temp=None, name="bs"):
+    temp = TEMP if temp is None else temp
     cir = os.path.join(WORK, f"{name}.cir")
     open(cir, "w").write("\n".join([f"* {name}", f'.include "{MODELS}"', f".temp {temp}"] + lines + [".end"]) + "\n")
     r = subprocess.run(["ngspice", "-b", cir], capture_output=True, text=True)

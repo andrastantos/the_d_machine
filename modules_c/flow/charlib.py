@@ -3,14 +3,14 @@
 Characterize the option-C boards with ngspice: timing arcs (delay, output slew) over input slew x load,
 input pin capacitances, latch setup/hold. Writes <outdir>/char.json.
 
-usage: charlib.py BOARDDIR [only-board ...]
+usage: charlib.py BOARDDIR [only-board ...]      (CHAR_TEMP=C sets the temperature, default 25)
   BOARDDIR/<board>/<board>.net.txt (sch2net.py) and .ports.json for aoi32, nand2, latch8, alu_slice, dec38.
   Pin capacitances: "caps" is the charge a full 0 <-> VCC input swing draws (what loads a driver),
   "caps_ss" the small-signal value at 1 MHz (much larger on a conducting PNP; not used).
 """
 import os, sys, json, re, math, random, itertools, subprocess
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from boardsim import spice_body, MODELS, WORK
+from boardsim import spice_body, MODELS, WORK, TEMP
 from rtl_slice import SLICE_MODEL, SLICE_PAIRS
 
 VCC = 3.3
@@ -20,7 +20,7 @@ LOADS = [3, 10, 30, 100, 300]     # pF
 T1, T2, TEND = 100.0, 700.0, 1300.0
 WIRE_PF = 3.0                     # board trace + edge connector + backplane share, added to every input pin
 
-def sim(body, static, drives, outs, loads, slew=None, tend=TEND, name="ch", extra=(), temp=25):
+def sim(body, static, drives, outs, loads, slew=None, tend=TEND, name="ch", extra=(), temp=TEMP):
     """drives: node -> list of (t_ns, v) PWL points (or a single edge description via pulse())"""
     lines = ["* char", f'.include "{MODELS}"', f".temp {temp}"] + body + [f"Vcc vcc 0 {VCC}"]
     for n, v in static.items(): lines.append(f"Vs_{n} {n} 0 {VCC * v}")
@@ -262,7 +262,7 @@ def input_cap_ls(body, static, pin, name="capls", slew=15):
     """Large-signal effective capacitance (pF): charge drawn from the pin's source over a full 0->VCC (and back)
     ramp, less the DC input current (interpolated across the edge), divided by VCC. Returns (max, [rise, fall])."""
     st = {k: v for k, v in static.items() if k != pin}
-    lines = ["* capls", f'.include "{MODELS}"', ".temp 25"] + body + [f"Vcc vcc 0 {VCC}"]
+    lines = ["* capls", f'.include "{MODELS}"', f".temp {TEMP}"] + body + [f"Vcc vcc 0 {VCC}"]
     lines += [f"Vs_{n} {n} 0 {VCC * v}" for n, v in st.items()]
     pts = [(0, 0)] + ramp(200, slew, True) + ramp(600, slew, False)
     lines.append(f"Vin {pin} 0 PWL(" + " ".join(f"{t:.3f}n {v:.3f}" for t, v in pts) + ")")

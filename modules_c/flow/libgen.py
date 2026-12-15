@@ -12,6 +12,8 @@ pin. The STA script puts an ideal clock on every EN pin whose rising edge stands
 phase; the enable's real delay from clk is added as clock latency. That is pessimistic (no time borrowing): a
 latch must have its data settled when its phase ends, and its output only counts as launched then.
 """
+import os
+TEMP = float(os.environ.get("CHAR_TEMP", "25"))   # only labels the library
 import json, sys, math
 
 WIRE_PF = 3.0
@@ -200,8 +202,8 @@ class Lib:
                 "library (tdm_c) {",
                 "  delay_model : table_lookup;", '  time_unit : "1ns";', '  voltage_unit : "1V";', '  current_unit : "1mA";',
                 '  pulling_resistance_unit : "1kohm";', '  leakage_power_unit : "1mW";', "  capacitive_load_unit (1, pf);",
-                "  nom_process : 1;", "  nom_voltage : 3.3;", "  nom_temperature : 25;",
-                "  operating_conditions (typ) { process : 1; voltage : 3.3; temperature : 25; }",
+                "  nom_process : 1;", "  nom_voltage : 3.3;", f"  nom_temperature : {TEMP:g};",
+                f"  operating_conditions (typ) {{ process : 1; voltage : 3.3; temperature : {TEMP:g}; }}",
                 "  default_operating_conditions : typ;",
                 "  input_threshold_pct_rise : 50;", "  input_threshold_pct_fall : 50;",
                 "  output_threshold_pct_rise : 50;", "  output_threshold_pct_fall : 50;",
