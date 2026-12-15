@@ -10,7 +10,8 @@ alone at 25, -25 and 125 C and reports its frequency over 300 us). The divider a
 same load on all eight outputs, for each load in LOADS.
 
 Followers (FOLLOWERS): an NPN emitter follower with a Schottky diode back to the output (Q3/D2 of
-circuit_sims/bjt/high_load_buf.asc) added to an output, as a push-pull driver for heavy loads. It is characterized as an
+circuit_sims/bjt/high_load_buf.asc; Q55/D14 on sys_clk1 in the schematic, net <output>_ef, else added here), as a
+push-pull driver for heavy loads. It is characterized as an
 extra output "<output>_ef" over LOADS, with the output itself at FOLLOWER_BASE_PF and the other outputs unloaded.
 
 Per output and load the JSON holds, in ns: the 50 % rising and falling edge times after a rising CLK_IN edge
@@ -66,8 +67,9 @@ def divider(load, follower=None):
     outs = list(PHASES)
     if follower:
         ef = follower + "_ef"
-        body += [f"Qef_{follower} VCC {follower} {ef} 2N3904", f"Def_{follower} {ef} {follower} BAT54",
-                 f"Cl_{follower} {follower} 0 {FOLLOWER_BASE_PF}p"] + ([f"Cl_{ef} {ef} 0 {load}p"] if load else [])
+        if not any(ef in l.split()[1:] for l in body):   # not drawn in the schematic: add it
+            body += [f"Qef_{follower} VCC {follower} {ef} 2N3904", f"Def_{follower} {ef} {follower} BAT54"]
+        body += [f"Cl_{follower} {follower} 0 {FOLLOWER_BASE_PF}p"] + ([f"Cl_{ef} {ef} 0 {load}p"] if load else [])
         outs.append(ef)
     elif load:
         body += [f"Cl_{p} {p} 0 {load}p" for p in PHASES]
