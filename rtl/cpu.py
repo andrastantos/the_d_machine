@@ -799,7 +799,7 @@ class Sequencer(Module):
 
         self.bus_wr <<= (~self.rst) & SelectOne(
             phase0, 0,
-            phase1, not_serve_interrupt & ~self.block_fetch,     # No write-back of a read that wasn't done
+            phase1, ~l_int_cycle.output_port & ~self.block_fetch,     # No write-back of a read that wasn't done
             phase2, 0,
             phase3, 0, # SWAP-only cycle
             phase4, 0,
@@ -1087,27 +1087,32 @@ class Sequencer(Module):
         l_skip.latch_port <<= gated(or_gate(phase1, phase4)) # clear in phase 1, set, if needed in phase4
         l_skip.input_port <<= phase4 & inst_is_predicate & condition_match & ~self.exception # A cancelled predicate must not skip either
 
-        # Interrupt enable/disable can happen in phase 0 for external interrupts or in phase 5 for ISWAP.
-        # We capture both in phase 1.
+        # Interrupt enable/disable can happen in phase 0 for external interrupts (the interrupt instruction disables them)
+        # or in phase 5 for ISWAP. Both take effect in phase 1: l_intdis_prev (INTDIS) loads at the start of phase 1,
+        # from l_intdis (the ISWAP flip, loaded in phase 5) or l_int_cycle (captured in phase 0: this is the interrupt
+        # instruction). Both are stable through phase 1, and the enable is a first-half latch like the ALU controls, so
+        # INTDIS switches once, at the start of the phase: the operand address of the interrupt instruction (the vector,
+        # [1]) is computed with the MMU off from the start. INTDIS doesn't decide anything about the instruction it
+        # changes in: serve_interrupt only matters in phase 0, and later phases use l_int_cycle.
         int_dis_next = Wire(logic)
 
-        l_intdis_prev.input_port <<= l_intdis.output_port
-        handling_interrupt = and_gate(self.serve_interrupt, phase2)
-        l_intdis.latch_port <<= gated(or_gate(phase5, handling_interrupt))
+        l_intdis_prev.input_port <<= or_gate(l_intdis.output_port, l_int_cycle.output_port)
+        l_intdis.latch_port <<= gated(phase5)
         l_intdis.reset_value_port <<= 1
         # Interrupts are disabled out of reset. Without its own reset value this latch only picked up l_intdis' 1 if its
         # enable happened to be open at the instant rst was released.
         l_intdis_prev.reset_value_port <<= 1
-        l_intdis_prev.latch_port <<= gated(or_gate(phase1, handling_interrupt))
-        # The interrupt instruction is an SWAPI, but its INTDIS flip must be suppressed: handling_interrupt already set
-        # INTDIS in phase 2, and flipping it in phase 5 would start the handler with interrupts enabled (and in user mode).
-        int_dis_next <<= (l_intdis_prev.output_port ^ inst_is_INST_SWAP & inst_field_d_n & ~self.user_mode & ~l_int_cycle.output_port) | self.rst | handling_interrupt
+        l_intdis_prev.latch_port <<= early(next_phase_decoder.decode(1))
+        # The interrupt instruction is an SWAPI, but its INTDIS flip must be suppressed: INTDIS was set in phase 1, and
+        # flipping it in phase 5 would start the handler with interrupts enabled (and in user mode).
+        int_dis_next <<= (l_intdis_prev.output_port ^ inst_is_INST_SWAP & inst_field_d_n & ~self.user_mode & ~l_int_cycle.output_port) | self.rst
         l_intdis.input_port <<= int_dis_next
         # We delay the change in interrupt state till the next instruction fetch. This is to prevent the MMU from throwing up when entering user mode.
         # Since interrupts are checked for in phase 0, this means that the first instruction after an ISWAP still executes with interrupts disabled, or
         # to put it differently, the first instruction after an ISWAP will execute even if interrupts are pending.
         self.intdis <<= l_intdis_prev.output_port
-        self.fetch_intdis <<= l_intdis.output_port
+        # l_intdis only loads the interrupt instruction's INTDIS in phase 5: until then, l_int_cycle says it
+        self.fetch_intdis <<= or_gate(l_intdis.output_port, l_int_cycle.output_port)
 
 
 class MmuAdd4(Module):

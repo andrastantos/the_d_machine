@@ -6,8 +6,10 @@
 # The image is a little-endian dump of 16-bit words (objcopy -O binary
 # output). The run ends when the program writes the termination port of
 # tb_cpu.py (0xffe0), whose value is printed as the exit code. See av.s for
-# the MMU access violation tests and memdest.s for the memory-destination ALU
-# instructions. Writes tb_fetch_av.vcd in the current directory.
+# the MMU access violation tests, memdest.s for the memory-destination ALU
+# instructions and intpend.s for interrupts. Bit 0 of the word at 0xffe1 drives
+# the external interrupt line (interrupt controller source 1): write it with
+# mov [-31], $rN. Writes tb_fetch_av.vcd in the current directory.
 
 import sys
 from silicon import *
@@ -47,6 +49,8 @@ class TB(Module):
     def simulate(self):
         data = open(sys.argv[1], "rb").read()
         self.mem.load(0, [data[i] | data[i+1] << 8 for i in range(0, len(data), 2)])
+        irq_port = 0xffe1
+        self.mem.set(irq_port, 0)
         def clk():
             # clk high for 4, low for 6; clk_n high for 4 in the middle of clk's low half; clk_2 high from 1 to 6
             yield 1
@@ -73,6 +77,7 @@ class TB(Module):
             if tb_cpu.termination_code is not None:
                 print(f"SIMULATION TERMINATED WITH EXIT CODE: 0x{tb_cpu.termination_code:04x}")
                 return
+            self.interrupt <<= (self.mem.get(irq_port) or 0) & 1
             yield from clk()
         print("SIMULATION TIMED OUT")
 
