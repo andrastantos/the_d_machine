@@ -401,6 +401,7 @@ class DataPath(Module):
 
     l_bus_d_load_bus_d = Input(logic)
     l_bus_d_load_alu_result = Input(logic)
+    l_bus_d_load_l_alu_result = Input(logic)
 
     alu_a_select_pc = Input(logic)
     alu_a_select_sp = Input(logic)
@@ -511,7 +512,8 @@ class DataPath(Module):
 
         l_bus_d.input_port <<= or_gate(
             and_gate(repeat(self.l_bus_d_load_bus_d, DataWidth), self.bus_d_in),
-            and_gate(repeat(self.l_bus_d_load_alu_result, DataWidth), alu_result)
+            and_gate(repeat(self.l_bus_d_load_alu_result, DataWidth), alu_result),
+            and_gate(repeat(self.l_bus_d_load_l_alu_result, DataWidth), l_alu_result.output_port)
         )
         l_alu_result.input_port <<= alu_result
         l_pc.input_port <<= l_alu_result.output_port
@@ -618,6 +620,7 @@ class Sequencer(Module):
 
     l_bus_d_load_bus_d =        Output(logic)
     l_bus_d_load_alu_result =   Output(logic)
+    l_bus_d_load_l_alu_result = Output(logic)
 
     alu_a_select_pc       = Output(logic)
     alu_a_select_sp       = Output(logic)
@@ -739,18 +742,23 @@ class Sequencer(Module):
         phase0 = phase_decoder.decode(0)    # Instruction fetch
         phase1 = phase_decoder.decode(1)    # Doesn't matter, latch is disabled
         phase2 = phase_decoder.decode(2)    # Data fetch, capture it for write-back
-        phase3 = phase_decoder.decode(3)    # SWAP cycle: in here we put l_bus_d into l_alu_result
-        phase4 = phase_decoder.decode(4)    # Capture ALU result
+        phase3 = phase_decoder.decode(3)    # SWAP: l_bus_d into l_alu_result; memory destination: execute into l_alu_result
+        phase4 = phase_decoder.decode(4)    # Execute (SWAP: the register into l_bus_d; memory destination: copy to l_bus_d)
         phase5 = phase_decoder.decode(5)    # Capture ALU result for result write-back
 
         self.opb_is_mem_ref <<= self.inst_field_opb[2] != OPB_CLASS_IMM
         opb_is_imm_ref = not_gate(self.opb_is_mem_ref)
-        # We skip over phase 4 for anything but a SWAP instruction
+        # A memory destination (other than SWAP): an ALU instruction whose result is written back to memory.
+        # These execute in phase 3, into l_alu_result, and copy the result to l_bus_d in phase 4. l_bus_d can't
+        # load the ALU's output directly, as other instructions do with l_alu_result: it holds the memory operand
+        # the ALU is computing from, and the result would race around the loop while the latch is open.
+        mem_dest = and_gate(inst_is_not_INST_SWAP, inst_is_not_predicate, self.opb_is_mem_ref, self.inst_field_d)
+        # We skip over phase 3 for anything but SWAP and memory destinations
         skip_phase = Wire(logic)
         #####
         ##### skip_phase can be safely grounded (by a jumper) to make every instruction execute in 6 phases
         #####
-        skip_phase <<= ~(inst_is_INST_SWAP | (~phase2))
+        skip_phase <<= ~(update_mem | (~phase2))
         #skip_phase <<= 0
         phase_increment = concat(skip_phase, ~skip_phase)
         #phase_increment = Select(inst_is_INST_SWAP | (~phase2), 2, 1)
@@ -765,7 +773,7 @@ class Sequencer(Module):
             # Swap always updates mem
             inst_is_INST_SWAP,
             # Not a predicate instruction --> field D determines if we write to memory
-            and_gate(inst_is_not_predicate, self.opb_is_mem_ref, self.inst_field_d)
+            mem_dest
         )
         update_reg <<= and_gate(
             or_gate(
@@ -828,7 +836,7 @@ class Sequencer(Module):
             phase1, 0,
             phase2, 1,
             phase3, 0, # SWAP cycle: in here we put l_bus_d into l_alu_result
-            phase4, inst_is_INST_SWAP | update_mem,
+            phase4, update_mem,
             phase5, 0,
         ))
 
@@ -845,16 +853,24 @@ class Sequencer(Module):
             phase1, 0, # Doesn't matter, latch is disabled
             phase2, 0, # Data fetch, capture it for write-back
             phase3, 0, # SWAP cycle: Doesn't matter, latch is disabled
-            phase4, 1, # Capture ALU result
-            phase5, 0  # Capture ALU result for result write-back
+            phase4, inst_is_INST_SWAP, # Capture the register SWAP writes to memory
+            phase5, 0  # Doesn't matter, latch is disabled
+        )
+        self.l_bus_d_load_l_alu_result <<= SelectOne(
+            phase0, 0,
+            phase1, 0,
+            phase2, 0,
+            phase3, 0,
+            phase4, inst_is_not_INST_SWAP, # Memory destination: copy the result, computed in phase 3
+            phase5, 0
         )
 
         self.l_alu_result_ld <<= gated(SelectOne(
             phase0, 1,
             phase1, 0,
             phase2, 0,
-            phase3, 1, # Capture result in l_alu_result for SWAP instructions
-            phase4, inst_is_not_INST_SWAP, # Capture result in l_alu_result in non-SWAP instructions only
+            phase3, 1, # SWAP: the memory value; memory destination: the result
+            phase4, not_gate(update_mem), # Capture the result, except where phase 3 did (l_bus_d copies it in phase 4)
             phase5, 0,
         ))
 
@@ -958,11 +974,14 @@ class Sequencer(Module):
             return l.output_port
 
         def alu_controls(phase0, phase1, phase2, phase3, phase4, phase5):
-            c_alu_cmd_nor   = and_gate(phase4, inst_is_INST_AND)
-            c_alu_cmd_nand  = and_gate(phase4, inst_is_INST_OR)
-            c_alu_cmd_xor   = and_gate(phase4, inst_is_INST_XOR)
-            c_alu_cmd_ror   = and_gate(phase4, inst_is_INST_ROR)
-            c_alu_cmd_rol   = and_gate(phase4, inst_is_INST_ROL)
+            # The instruction executes in phase 3 for memory destinations, in phase 4 otherwise. (SWAP passes l_bus_d
+            # through in phase 3 and executes in phase 4; in phase 4 of a memory destination the ALU's result isn't used.)
+            ex = or_gate(and_gate(phase3, mem_dest), and_gate(phase4, not_gate(mem_dest)))
+            c_alu_cmd_nor   = and_gate(ex, inst_is_INST_AND)
+            c_alu_cmd_nand  = and_gate(ex, inst_is_INST_OR)
+            c_alu_cmd_xor   = and_gate(ex, inst_is_INST_XOR)
+            c_alu_cmd_ror   = and_gate(ex, inst_is_INST_ROR)
+            c_alu_cmd_rol   = and_gate(ex, inst_is_INST_ROL)
             c_alu_cmd_add   = not_gate(or_gate(
                 c_alu_cmd_nor,
                 c_alu_cmd_nand,
@@ -971,12 +990,12 @@ class Sequencer(Module):
                 c_alu_cmd_rol,
             ))
 
-            c_alu_inv_a = and_gate(phase4, or_gate(
+            c_alu_inv_a = and_gate(ex, or_gate(
                 inst_is_INST_OR,
                 inst_is_INST_AND,
                 inst_is_INST_ISUB,
             ))
-            c_alu_inv_b = and_gate(phase4, or_gate(
+            c_alu_inv_b = and_gate(ex, or_gate(
                 inst_is_INST_OR,
                 inst_is_INST_AND,
                 inst_is_INST_SUB,
@@ -984,7 +1003,7 @@ class Sequencer(Module):
             ))
             c_alu_c_in = or_gate(
                 and_gate(phase0, ~l_was_branch.output_port),
-                and_gate(phase4, or_gate(
+                and_gate(ex, or_gate(
                     inst_is_INST_AND,
                     inst_is_INST_SUB,
                     inst_is_INST_ISUB,
@@ -998,7 +1017,7 @@ class Sequencer(Module):
                 phase0, AluASelect.pc,   # increment PC or do nothing (i.e. adding 0)
                 phase1, opb_base,   # compute opb offset
                 phase2, opb_base,   # compute opb offset
-                phase3, AluASelect.l_bus_d, # skip-cycle for SWAP only
+                phase3, Select(mem_dest, AluASelect.l_bus_d, opa_select), # SWAP: pass l_bus_d; memory destination: execute
                 phase4, opa_select, # execute instruction
                 phase5, AluASelect.pc,   # increment PC or do nothing (i.e. adding 0)
             )
@@ -1016,8 +1035,8 @@ class Sequencer(Module):
 
             c_alu_b_select_immed = or_gate(phase1, phase2)
             c_alu_b_select_one = and_gate(l_skip.output_port, or_gate(phase0, phase5))
-            c_alu_b_select_l_bus_d = and_gate(phase4, alu_b_is_mem_ref_for_exec)
-            c_alu_b_select_l_bus_a = and_gate(phase4, alu_b_is_imm_ref_for_exec)
+            c_alu_b_select_l_bus_d = and_gate(ex, alu_b_is_mem_ref_for_exec)
+            c_alu_b_select_l_bus_a = and_gate(ex, alu_b_is_imm_ref_for_exec)
             return {k: v for k, v in locals().items() if k.startswith("c_alu_")}
 
         ctl = alu_controls(*(next_phase_decoder.decode(i) for i in range(6)))
@@ -1376,6 +1395,7 @@ class Cpu(Module):
 
         data_path.l_bus_d_load_bus_d <<= sequencer.l_bus_d_load_bus_d
         data_path.l_bus_d_load_alu_result <<= sequencer.l_bus_d_load_alu_result
+        data_path.l_bus_d_load_l_alu_result <<= sequencer.l_bus_d_load_l_alu_result
 
         data_path.alu_a_select_pc <<= sequencer.alu_a_select_pc
         data_path.alu_a_select_sp <<= sequencer.alu_a_select_sp

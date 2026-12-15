@@ -22,7 +22,7 @@ Writes WORKDIR/hold_phase.txt and prints it.
 import sys, os, re, json, itertools, subprocess
 
 STA = "/opt/asic_tools/opensta/bin/sta"
-NEXT = {0: [1], 1: [2], 2: [3, 4], 3: [4], 4: [5], 5: [0]}      # 2 -> 3 for SWAP only
+NEXT = {0: [1], 1: [2], 2: [3, 4], 3: [4], 4: [5], 5: [0]}      # 2 -> 3 for SWAP and memory destinations
 X = None
 
 def lib_functions(lib):
