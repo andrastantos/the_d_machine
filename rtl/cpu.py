@@ -666,6 +666,8 @@ class Sequencer(Module):
     operand_req = Output(logic)
     fetch_precheck = Output(logic)
     operand_precheck = Output(logic)
+    # Which bus read the address latch is to receive next: the fetch (phases 5 and 0) or the operand read (phases 1 to 4)
+    fetch_side = Output(logic)
     block_fetch = Input(logic)
     block_operand = Input(logic)
     # INTDIS as it will be for the next instruction fetch. Differs from intdis only between phase 5 of an
@@ -810,6 +812,8 @@ class Sequencer(Module):
         # phase, so they are stable when the phase starts and the strobe doesn't glitch.
         self.fetch_req <<= (~self.rst) & phase0 & not_serve_interrupt
         self.operand_req <<= (~self.rst) & phase2 & self.opb_is_mem_ref
+        # Ungated: it only switches at the start of phases 1 and 5, while the address latch is closed
+        self.fetch_side <<= or_gate(phase5, phase0)
         self.bus_rd <<= (~self.rst) & SelectOne(
             phase0, not_serve_interrupt & ~self.block_fetch,
             phase1, 0,
@@ -1178,6 +1182,9 @@ class Mmu(Module):
     # The phases preceding those (5 and 1), where the ALU already computes the same address.
     fetch_precheck = Input(logic)
     operand_precheck = Input(logic)
+    # Selects the translation the address latch needs next: the fetch's (phases 5 and 0) or the operand's (phases 1 to 4)
+    fetch_side = Input(logic)
+    opb_is_mem_ref = Input(logic)
     # Asserted if the upcoming fetch or operand read must not be started, because it's an access violation.
     block_fetch = Output(logic)
     block_operand = Output(logic)
@@ -1194,11 +1201,16 @@ class Mmu(Module):
 
         # We MUST disable the MMU once we're not in user mode. The CPU sequencer relies on us removing the exception input once we're in the handler.
         mmu_active = and_gate(mmu_user_mode, self.int_en)
-        # The logical address is the raw ALU output, which is only an address while it's latched for a bus cycle.
-        # In other phases it's an immediate, an operation result or the next PC: those must neither be translated
-        # (immediates are read back from the address latch in phase 4) nor checked against the limit.
+        # The logical address is the raw ALU output. The address latch (open in phases 0 and 2) passes it to the bus, and
+        # it must only be translated when it's a bus address: always in phase 0 (the fetch), and in phase 2 only for
+        # memory operands (immediates are read back from the address latch in phase 4).
+        # Translation is selected for the next latch opening, not just while it's open: the fetch's in phases 5 and 0,
+        # the operand's in phases 1 to 4. Phase 5 computes the same address as phase 0, and phase 1 the same as phase 2,
+        # so the physical address has settled when the latch opens, and the bus address doesn't change again at the
+        # start of the read cycle. The selection switches at the start of phases 1 and 5, while the latch is closed.
+        # The interrupt cycle's phase 0 is translated too: no read is done and the address isn't used.
         fetch_mmu_active = and_gate(mmu_user_mode, self.fetch_int_en)
-        mmu_en = or_gate(and_gate(fetch_mmu_active, self.fetch_req), and_gate(mmu_active, self.operand_req))
+        mmu_en = Select(self.fetch_side, and_gate(mmu_active, self.opb_is_mem_ref), fetch_mmu_active)
 
         self.physical_addr[8:0] <<= self.logical_addr[8:0]
         # physical page = logical page + offset (when the MMU is enabled): two 4-bit adder boards, the top bit unused
@@ -1378,6 +1390,8 @@ class Cpu(Module):
         sequencer.user_mode <<= mmu.user_mode
         mmu.fetch_req <<= sequencer.fetch_req
         mmu.operand_req <<= sequencer.operand_req
+        mmu.fetch_side <<= sequencer.fetch_side
+        mmu.opb_is_mem_ref <<= sequencer.opb_is_mem_ref
         mmu.fetch_precheck <<= sequencer.fetch_precheck
         mmu.operand_precheck <<= sequencer.operand_precheck
         sequencer.block_fetch <<= mmu.block_fetch
