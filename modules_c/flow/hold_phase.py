@@ -74,8 +74,12 @@ def enable_phases(netv, funcs, phase_rst):
             phase_q[int(m.group(1))] = (pins.get("Q"), pins.get("QN"))
     assert sorted(phase_q) == [0, 1, 2], phase_q
     result = {}
-    for ph in range(6):
-        val = {"1'b0": 0, "1'b1": 1, "clk": 0, "clk_n": 1, "clk_2": 1, "rst": 0}
+    FIRST_HALF.clear()
+    for ph, half in [(ph, h) for ph in range(6) for h in (2, 1)]:
+        if half == 2:                   # second half of the phase
+            val = {"1'b0": 0, "1'b1": 1, "clk": 0, "clk_sel": 0, "clk_n": 1, "clk_2": 1, "rst": 0}
+        else:                           # first half: latches on clk (directly or through a buffer)
+            val = {"1'b0": 0, "1'b1": 1, "clk": 1, "clk_sel": 1, "clk_n": 0, "clk_2": 0, "rst": 0}
         for bit, (q, qn) in phase_q.items():
             b = ((ph >> bit) & 1) ^ (1 - ((phase_rst >> bit) & 1))     # stored inverted if it resets to 0
             if q: val[q] = b
@@ -97,9 +101,16 @@ def enable_phases(netv, funcs, phase_rst):
             if not changed:
                 break
         for inst, en in latch_en.items():
-            if en == "clk" or get(en) in (1, X):      # clk: the phase slave, open in the first half of every phase
+            if half == 2 and get(en) in (1, X):
                 result.setdefault(en, set()).add(ph)
+            if half == 1 and get(en) == 1:
+                FIRST_HALF.add(en)
+    for en in FIRST_HALF:               # open in the first half of every phase (the phase register, early-decoded
+        result[en] = set(range(6))      # controls): they load in every phase
     return result, latch_en
+
+FIRST_HALF_CLOCKS = {"clk", "clk_sel"}  # clock ports whose latches load in the first half (see sta_run.py)
+FIRST_HALF = set()                      # enable nets open in the first half of every phase (set by enable_phases)
 
 def main():
     lib, wd = sys.argv[1], sys.argv[2]
@@ -111,16 +122,25 @@ def main():
     probes = json.load(open(os.path.join(wd, "en_probes.json")))
     src = json.load(open(os.path.join(wd, "clk_source.json")))
     P = src["clk"]["period"]
-    bit2probe = {f"n{b}": p for p, b in probes.items()}
+    bit2probe = {(b if isinstance(b, str) else f"n{b}"): p for p, b in probes.items()}
     groups = {}
     for inst, en in latch_en.items():
         groups.setdefault(en, []).append(inst)
     names = {en: f"en_{k}" for k, en in enumerate(sorted(groups))}      # same numbering as sta_run.py pass 2
     def closing_min(en):
         p = bit2probe.get(en, en)
-        if p == "clk": return 0.0
+        if p in FIRST_HALF_CLOCKS: return src[p]["rise"]
         if p in src: return src[p]["fall"] - P
         return lat[p]["fall_min"]
+    def pass2_latency(en):              # clock source latency of the group in pass 2 (min)
+        p = bit2probe.get(en, en)
+        if p in FIRST_HALF_CLOCKS: return src[p]["rise"]
+        if p in src: return src[p]["fall"] - P
+        return lat[p]["fall_min"]
+    def closing_first_half(en):         # a first-half latch closes when clk falls, plus its buffer
+        p = bit2probe.get(en, en)
+        if p in src: return src[p]["fall"]
+        return lat[p]["close_max"]
     def opening(en):
         p = bit2probe.get(en, en)
         if p == "clk": return 0.0
@@ -151,8 +171,8 @@ def main():
         head, body = blk.split("\n", 1)
         dn, sn = head.split()
         dst, s_ = rev[dn], rev.get(sn, sn)
-        for ep, slack in re.findall(r"^(\S+)/D \(LATCH\)\s+[-\d.]+\s+[-\d.]+\s+([-\d.]+)", body, re.M):
-            slack = float(slack)
+        for ep, req, arr, slack in re.findall(r"^(\S+)/D \(LATCH\)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)", body, re.M):
+            req, arr, slack = float(req), float(arr), float(slack)
             if s_ == "@inputs":
                 rows.append((slack, slack, ep, "inputs", "pass-2 check"))
                 continue
@@ -169,6 +189,14 @@ def main():
                 continue
             sh, why = min(shifts)
             rows.append((slack, slack + sh, ep, names[s_], why))
+            if dst in FIRST_HALF and s_ not in FIRST_HALF and any(p in ps for p in pd):
+                # a first-half latch must have closed before a source open in the second half of the same phase
+                # changes its data: source opening + min delay against destination closing + hold time
+                hold_t = req - pass2_latency(dst)
+                chg = opening(s_) + (arr - pass2_latency(s_))
+                cl = closing_first_half(dst)
+                rows.append((chg - cl - hold_t, chg - cl - hold_t, ep, names[s_],
+                             f"source opens at {opening(s_):.0f}, destination closes at {cl:.0f} ns"))
     fails = [r_ for r_ in rows if r_[1] is not None and r_[1] < 0]
     false_ = [r_ for r_ in rows if r_[0] < 0 and (r_[1] is None or r_[1] >= 0)]
     out.append("")
@@ -194,6 +222,11 @@ def main():
             summ[k] = (min(a[0], ps_), a[1] + 1)
         for (rg, sn, why), (s2, n) in sorted(summ.items(), key=lambda kv: kv[1][0]):
             out.append(f"  {rg:40s} from {sn:7s} {s2:7.1f}  ({n} bits; {why})")
+    fh = sorted((r_ for r_ in rows if "destination closes" in r_[4]), key=lambda r_: r_[1])
+    if fh:
+        out.append("First-half latches (on clk) closing before second-half sources of the same phase open and change:")
+        for slack, ps_, ep, sn, why in fh[:6]:
+            out.append(f"  {ep:40s} from {sn:7s} {ps_:7.1f}  ({why})")
     for title, sel in (("from input ports", lambda r_: r_[3] == "inputs"), ("between latches", lambda r_: r_[3] != "inputs")):
         out.append(f"Smallest phase-aware hold margins {title}:")
         for slack, ps_, ep, sn, why in sorted((r_ for r_ in rows if r_[1] is not None and sel(r_)), key=lambda r_: r_[1])[:6]:

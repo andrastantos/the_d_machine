@@ -9,8 +9,13 @@ CLK_IN (the crystal takes ~100 us to take over from the amplifier's own ~10 MHz 
 alone at 25, -25 and 125 C and reports its frequency over 300 us). The divider and its output stages are simulated as drawn, with the
 same load on all eight outputs, for each load in LOADS.
 
+Followers (FOLLOWERS): an NPN emitter follower with a Schottky diode back to the output (Q3/D2 of
+circuit_sims/bjt/high_load_buf.asc) added to an output, as a push-pull driver for heavy loads. It is characterized as an
+extra output "<output>_ef" over LOADS, with the output itself at FOLLOWER_BASE_PF and the other outputs unloaded.
+
 Per output and load the JSON holds, in ns: the 50 % rising and falling edge times after a rising CLK_IN edge
-(the one just before sys_clk1 rises; the divider's count after reset is arbitrary), and the 20-80 % slews.
+(the one just before sys_clk1 rises; the divider's count after reset is arbitrary), and the 20-80 % slews
+(for a follower, which swings ~0.6-2.75 V, 1.5 times the 30-70 % time).
 """
 import os, sys, json, subprocess
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -27,6 +32,8 @@ LOADS = [0, 30, 100, 300]           # pF on every sys_clk output
 OSC = {"Q6", "Q7", "Q8", "Q9", "D2", "D13", "R5", "R6", "R7", "R8", "R12", "R48", "R49", "R50", "R52", "R53",
        "L1", "C2", "C3", "C4", "C5", "R51"}
 PHASES = [f"sys_clk{k}" for k in range(1, 9)]
+FOLLOWERS = ["sys_clk1"]
+FOLLOWER_BASE_PF = 50
 
 def netlist():
     lines, rep = convert(ASC)
@@ -51,29 +58,36 @@ def crossings(t, v, lvl, edge):
             out.append(t[k - 1] + (t[k] - t[k - 1]) * (lvl - v[k - 1]) / (v[k] - v[k - 1]))
     return out
 
-def divider(load):
+def divider(load, follower=None):
     body, _ = netlist()
     body = [l for l in body if l.split()[0] not in OSC]
     tp = 1e9 / F_XTAL
     body.append(f"Vxtal CLK_IN 0 PULSE(0 {VCC} 0 2n 2n {tp / 2 - 2:.3f}n {tp:.3f}n)")
-    if load:
+    outs = list(PHASES)
+    if follower:
+        ef = follower + "_ef"
+        body += [f"Qef_{follower} VCC {follower} {ef} 2N3904", f"Def_{follower} {ef} {follower} BAT54",
+                 f"Cl_{follower} {follower} 0 {FOLLOWER_BASE_PF}p"] + ([f"Cl_{ef} {ef} 0 {load}p"] if load else [])
+        outs.append(ef)
+    elif load:
         body += [f"Cl_{p} {p} 0 {load}p" for p in PHASES]
-    t, w = sim(f"clockgen_{load}", body, 8 * 8 * tp, 0.1, ["CLK_IN"] + PHASES)
+    t, w = sim(f"clockgen_{load}{'_' + follower if follower else ''}", body, 8 * 8 * tp, 0.1, ["CLK_IN"] + outs)
     t0 = [x for x in crossings(t, w["CLK_IN"], VCC / 2, "r") if x > 4 * 8 * tp][0]     # settled
     res = {}
-    for p in PHASES:
+    for p in outs:
         v = w[p]
         r = [x for x in crossings(t, v, VCC / 2, "r") if x > t0][0]
         f = [x for x in crossings(t, v, VCC / 2, "f") if x > r][0]
-        def slew(edge, at):
-            a = crossings(t, v, 0.2 * VCC, edge); b = crossings(t, v, 0.8 * VCC, edge)
+        lo, hi, k = (0.3, 0.7, 1.5) if p.endswith("_ef") else (0.2, 0.8, 1.0)   # a follower swings ~0.6-2.75 V:
+        def slew(edge, at):                                                       # 20-80 % equivalent from 30-70 %
+            a = crossings(t, v, lo * VCC, edge); b = crossings(t, v, hi * VCC, edge)
             a = min(a, key=lambda x: abs(x - at)); b = min(b, key=lambda x: abs(x - at))
-            return abs(b - a)
+            return abs(b - a) * k
         res[p] = {"rise": r - t0, "fall": f - t0, "rise_slew": slew("r", r), "fall_slew": slew("f", f)}
     # the divider's count after reset is arbitrary: refer every edge to the 8 MHz rising edge just before sys_clk1 rises
     per = 8 * tp / 2
     shift = (res["sys_clk1"]["rise"] // tp) * tp
-    for p in PHASES:
+    for p in outs:
         d = res[p]
         r = (d["rise"] - shift) % per
         d["fall"], d["rise"] = r + (d["fall"] - d["rise"]), r
@@ -107,9 +121,16 @@ def main():
         for p in PHASES:
             for k, v in r[p].items():
                 data["phases"][p][k].append(round(v, 2))
+    for f in FOLLOWERS:
+        data["phases"][f + "_ef"] = {k: [] for k in ("rise", "fall", "rise_slew", "fall_slew")}
+        data["follower_base_pf"] = FOLLOWER_BASE_PF
+        for load in LOADS:
+            r = divider(load, f)
+            for k, v in r[f + "_ef"].items():
+                data["phases"][f + "_ef"][k].append(round(v, 2))
     json.dump(data, open(out, "w"), indent=1)
     print(f"period {data['period']:.1f} ns; edges after a rising 8 MHz edge (ns), per load {LOADS} pF")
-    for p in PHASES:
+    for p in data["phases"]:
         d = data["phases"][p]
         print(f"  {p}: rise {d['rise']}  high {[round(f - r, 1) for r, f in zip(d['rise'], d['fall'])]}"
               f"  slew r {d['rise_slew']} f {d['fall_slew']}")

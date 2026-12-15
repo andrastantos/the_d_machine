@@ -7,6 +7,11 @@ Post-process the Yosys mapping (mapped.json) for the option-C boards:
   * fold inverters: an INV whose input comes from a gate becomes that gate's other output (a complementary
     view of the same physical gate); on a latch or ALU slice it becomes the complementary output pin;
   * group complementary views with the same inputs into one physical gate;
+  * clock buffer: the latches on clk other than the phase register (the early-decoded ALU controls) get their
+    enable from a separate driver, so the clock generator's own output only drives the phase register.
+    CLK_BUF=ef (default): an emitter follower (+ Schottky diode) in the clock generator on the same output, a new
+    clock input clk_sel; CLK_BUF=buf: a BUF board gate (emitter follower + Schottky-clamped inverter, twice);
+    CLK_BUF=0: they stay on clk;
   * count boards; write the STA netlist (and a variant with probe ports on the latch enables).
 
 usage: post.py mapped.json OUTDIR
@@ -159,6 +164,23 @@ def main(fn, out):
             x = c["connections"]["A"][0]
             inv_src[cells[drv[x][0]]["type"] + "." + drv[x][1] if x in drv else "input port"] += 1
     stats_inv = ", ".join(f"{k} {v}" for k, v in inv_src.most_common())
+    # ---------------- clock buffer ----------------
+    clk_buf = os.environ.get("CLK_BUF", "ef")
+    if clk_buf != "0" and "clk" in m["ports"]:
+        clkbit = m["ports"]["clk"]["bits"][0]
+        sel = [n for n, c in cells.items() if c["type"] == "LATCH" and c["connections"]["EN"][0] == clkbit
+               and not n.startswith("sequencer.phase[")]
+        if sel:
+            nb = newbit()
+            bitnames[nb] = "clk_sel"
+            if clk_buf == "buf":
+                cells["clkbuf_sel"] = {"type": "BUF", "connections": {"A": [clkbit], "Y": [nb]},
+                                       "port_directions": {"A": "input", "Y": "output"}}
+            else:                       # a second output of the clock generator
+                m["ports"]["clk_sel"] = {"direction": "input", "bits": [nb]}
+            for n in sel:
+                cells[n]["connections"]["EN"] = [nb]
+            stats[f"latch enables moved behind the clock buffer"] += len(sel)
     # group remaining complementary pairs
     sig = defaultdict(list)
     for n, c in cells.items():
@@ -202,6 +224,7 @@ def main(fn, out):
     # ---------------- netlist ----------------
     write_netlist(m, cells, os.path.join(out, "cpu_c.v"), probes=False)
     en_nets = write_netlist(m, cells, os.path.join(out, "cpu_c_probe.v"), probes=True)
+    en_nets = {p: (bitnames[b] if bitnames.get(b) == "clk_sel" else b) for p, b in en_nets.items()}   # named nets by name
     json.dump(en_nets, open(os.path.join(out, "en_probes.json"), "w"), indent=1)
 
 def write_netlist(m, cells, fn, probes):
@@ -231,7 +254,7 @@ def write_netlist(m, cells, fn, probes):
                         probe_ports[b] = f"en_probe_{len(probe_ports)}"; name[b] = probe_ports[b]
     def bitname(b):
         if isinstance(b, str): return "1'b" + (b if b in "01" else "0")
-        if b not in name: name[b] = f"n{b}"
+        if b not in name: name[b] = "clk_sel" if m["_bitnames"].get(b) == "clk_sel" else f"n{b}"
         return name[b]
     # readable instance names for latches / RS flops: the register bit they drive
     bitnames = m["_bitnames"]

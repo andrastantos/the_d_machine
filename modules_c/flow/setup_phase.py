@@ -24,7 +24,7 @@ Writes WORKDIR/setup_phase.txt and prints it.
 """
 import sys, os, re, json, subprocess
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from hold_phase import lib_functions, enable_phases, phase_reset_value, STA
+from hold_phase import lib_functions, enable_phases, phase_reset_value, STA, FIRST_HALF
 
 PRED = {0: [5], 1: [0], 2: [1], 3: [2], 4: [3, 2], 5: [4]}
 INF = float("inf")
@@ -147,9 +147,11 @@ def main():
     # Latches enabled by clk other than the phase register (e.g. early-decoded controls) load in the first half of a
     # phase from latches that were open in the second half of the previous one: a group of their own.
     SEL = "clk:sel"
+    sel_net = None
     for i, en in list(latch_en.items()):
-        if en == "clk" and not i.startswith("L_sequencer_phase_"):
+        if en in FIRST_HALF and not i.startswith("L_sequencer_phase_"):   # on clk, directly or through a buffer
             latch_en[i] = SEL
+            sel_net = en
     if SEL in latch_en.values():
         phases[SEL] = set(range(6))
     lat = json.load(open(os.path.join(wd, "en_latency.json")))
@@ -161,7 +163,7 @@ def main():
         print(f"  what-if: {p} loads in phases {sorted(phases[net])}")
     src = json.load(open(os.path.join(wd, "clk_source.json")))
     P = src["clk"]["period"]
-    bit2probe = {f"n{b}": p for p, b in probes.items()}
+    bit2probe = {(b if isinstance(b, str) else f"n{b}"): p for p, b in probes.items()}
     groups = {}
     for inst, en in latch_en.items():
         groups.setdefault(en, []).append(inst)
@@ -188,8 +190,14 @@ def main():
         m = re.search(r"^\S+ \(output\)\s+[-\d.]+\s+([-\d.]+)", body, re.M)
         if m:
             open_max[p] = max(open_max.get(p, -INF), float(m.group(1)))
+    def sel_lat(key, clk_value):        # edge of the early-decoded controls' enable: clk itself or buffered
+        p = bit2probe.get(sel_net, sel_net)
+        if p == "clk": return clk_value
+        if p in src:                    # a clock port of its own (clk_sel from the clock generator)
+            return src[p]["fall"] if key == "close_max" else src[p]["rise"]
+        return lat[p][key]
     def opening(en):
-        if en == SEL: return 0.0
+        if en == SEL: return sel_lat("rise_max", 0.0)
         p = bit2probe.get(en, en)
         if p == "clk": return 0.0
         if p in src: return src[p]["rise"]
@@ -197,7 +205,7 @@ def main():
         print(f"  note: no opening time for {names[en]} ({p}); assuming it opens when clk_n rises")
         return src["clk_n"]["rise"]
     def closing(en):                    # latest closing time, after the clk rise that ends the phase
-        if en == SEL: return 0.0          # pass 2 times it as a flop on the clk rise
+        if en == SEL: return sel_lat("fall_max", 0.0)     # pass 2 times it as a flop on its opening edge
         p = bit2probe.get(en, en)
         if p == "clk": return 0.0
         if p in src: return src[p]["fall"] - P
@@ -284,7 +292,7 @@ def main():
 
     # arrival at every endpoint in every phase in which its latch is enabled
     def close_abs(g):                   # latest closing in the frame of the phase it is open in
-        if g == SEL: return src["clk"]["fall"]
+        if g == SEL: return sel_lat("close_max", src["clk"]["fall"])
         return P + lat_src[g]
     memo, busy, loops = {}, set(), []
     def d_arrival(g, k):                # latest data arrival at any D of group g in phase k, and its source chain
@@ -359,7 +367,7 @@ def main():
             for k in range(6):
                 a, chain = arrival(ep, k)
                 if a == -INF: continue
-                sel_rows.append((req[ep] - P - a, req[ep] - P + clk_fall - a, ep, k, chain))
+                sel_rows.append((req[ep] - P - a, req[ep] - P + close_abs(SEL) - sel_lat("fall_max", 0.0) - a, ep, k, chain))
             continue
         p2 = min(rq - arr for (e, s_), (rq, arr) in flat.items() if e == ep)
         for k in sorted(phases.get(g, [])):

@@ -47,6 +47,9 @@ if has_clk_n:
     clocks["clk_n"] = os.environ.get("CLK_N_PHASE", "sys_clk5")
 if re.search(r"^\s*input\s+clk_2\s*;", netv, re.M):
     clocks["clk_2"] = os.environ.get("CLK_2_PHASE", "sys_clk2")
+if re.search(r"^\s*input\s+clk_sel\s*;", netv, re.M):  # the early-decoded controls' enable: a follower on clk's output
+    clocks["clk_sel"] = os.environ.get("CLK_SEL_PHASE", "sys_clk1_ef")
+FIRST_HALF_CLOCKS = {"clk", "clk_sel"}  # latches on these load in the first half of the phase
 clk_sdc, src = [], {}
 loads = {}
 if cg:
@@ -65,7 +68,7 @@ for c, ph in clocks.items():
         rs, fs = d["rise_slew"], d["fall_slew"]
     else:
         ph = "ideal"
-        r, f = {"clk": (0.0, P / 2), "clk_n": (P / 2, P), "clk_2": (P / 8, P * 5 / 8)}[c]
+        r, f = {"clk": (0.0, P / 2), "clk_n": (P / 2, P), "clk_2": (P / 8, P * 5 / 8), "clk_sel": (0.0, P / 2)}[c]
         rs = fs = 0.0
     assert f < P + 1e-6, f"{c}: falling edge {f:.1f} past the period; rotate the waveform"
     clk_sdc += [f"create_clock -name {c} -period {P} -waveform {{{r:.2f} {f:.2f}}} [get_ports {c}]",
@@ -113,6 +116,11 @@ for p in probes:
             t.append(f"report_checks -from [get_ports clk_n] -fall_to [get_ports {p}] -path_delay {mm} -format end")
         t.append(f'puts "PROBE {p} close_phase {mm}"')
         t.append(f"report_checks -from {phase_regs} -fall_to [get_ports {p}] -path_delay {mm} -format end")
+    for mm in ("max", "min"):           # enables buffered from clk (first-half latches): when they open and close
+        t.append(f'puts "PROBE {p} close_clk {mm}"')
+        t.append(f"report_checks -from [get_ports clk] -fall_to [get_ports {p}] -path_delay {mm} -format end")
+        t.append(f'puts "PROBE {p} open_clk {mm}"')
+        t.append(f"report_checks -from [get_ports clk] -rise_to [get_ports {p}] -path_delay {mm} -format end")
     for c in clocks:                    # when the enable opens: its rising edge through a clock port
         if c != "clk":
             t.append(f'puts "PROBE {p} open_{c} min"')
@@ -141,6 +149,11 @@ for p, v in raw.items():
         opens = [v[k] for k in v if k.startswith("open_") and k.endswith("_min")]
         if opens:
             lat[p]["rise_min"] = min(opens)  # absolute, after the clk rise that starts the phase
+    elif "close_clk_max" in v:          # buffered clk: a first-half latch, timed like the phase register as a flop
+        gated[p] = None                 # on its opening edge (pass 2); its closing is kept for the phase-aware checks
+        lat[p] = {"first_half": True, "fall_max": v["open_clk_max"], "fall_min": v["open_clk_min"],
+                  "rise_min": v["open_clk_min"], "rise_max": v["open_clk_max"],
+                  "close_max": v["close_clk_max"], "close_min": v["close_clk_min"]}
     else:                               # not gated: closes when its decode falls after the phase change
         gated[p] = False
         lat[p] = {"fall_max": v.get("close_phase_max", 0.0), "fall_min": v.get("close_phase_min", 0.0)}
@@ -149,7 +162,8 @@ if has_clk_n:
     print(f"  gated enables must have settled before clk_n rises at {src['clk_n']['rise']:.1f} ns")
 for p, v in sorted(lat.items(), key=lambda kv: -kv[1]["fall_max"]):
     extra = (f"   decode settles {v['settle']:7.1f}, margin {src['clk_n']['rise'] - v['settle']:6.1f}" if gated[p]
-             else "   NOT gated by clk_n")
+             else f"   buffered clk: opens {v['rise_min']:.1f}-{v['rise_max']:.1f}, closes {v['close_min']:.1f}-{v['close_max']:.1f}"
+             if gated[p] is None else "   NOT gated by clk_n")
     print(f"  {p:14s} {v['fall_min']:7.1f} {v['fall_max']:7.1f}{extra}")
 json.dump(lat, open(os.path.join(wd, "en_latency.json"), "w"), indent=1)
 
@@ -158,14 +172,15 @@ net = open(os.path.join(wd, "cpu_c.v")).read()
 groups = {}
 for inst, en in re.findall(r"^\s*LATCH (\S+) \(.*?\.EN\(([^)]+)\)", net, re.M):
     groups.setdefault(en, []).append(inst)
-bit2probe = {f"n{b}": p for p, b in probes.items()}
+bit2probe = {(b if isinstance(b, str) else f"n{b}"): p for p, b in probes.items()}
 clkinfo = []
 t = [f"read_liberty {lib}", f"read_verilog {wd}/cpu_c.v", "link_design Cpu",
      f"create_clock -name vclk -period {P}"] + loop_cuts
 for k, (en, insts) in enumerate(sorted(groups.items())):
     p = bit2probe.get(en, en)
     if p in clocks:                     # EN is a clock port: closes at that clock's falling edge
-        Lmax = Lmin = 0.0 if p == "clk" else src[p]["fall"] - P
+        # first-half latches are timed as flops on the opening edge, like the phase register on clk
+        Lmax = Lmin = src[p]["rise"] if p in FIRST_HALF_CLOCKS else src[p]["fall"] - P
     else:
         Lmax = lat.get(p, {}).get("fall_max", 0.0)
         Lmin = lat.get(p, {}).get("fall_min", 0.0)
