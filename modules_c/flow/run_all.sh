@@ -10,7 +10,8 @@
 #   lib      lib/char.json -> lib/tdm_c.lib
 #   synth    synth/build/Cpu.sv -> build/synth/ (mapped netlist, board count in boards.txt)
 #   sta      two-pass OpenSTA run -> build/synth/sta_summary.txt, per-register summary on stdout;
-#            phase-aware hold check -> build/synth/hold_phase.txt
+#            phase-aware hold check -> build/synth/hold_phase.txt;
+#            phase-aware setup check -> build/synth/setup_phase.txt (PHASES=... for a what-if, see setup_phase.py)
 #            (period from lib/clock_gen.json; PERIOD=ns overrides it)
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
@@ -39,7 +40,9 @@ for step in $steps; do
     sta)     python3 $here/sta_run.py $mc/lib/tdm_c.lib $build/synth $PERIOD > $build/synth/sta_summary.txt
              python3 $here/sta_report.py $build/synth | tee $build/synth/sta_report.txt
              python3 $here/hold_phase.py $mc/lib/tdm_c.lib $build/synth > /dev/null
-             sed -n '/^Pass-2 hold/,$p' $build/synth/hold_phase.txt ;;
+             sed -n '/^Pass-2 hold/,$p' $build/synth/hold_phase.txt
+             python3 $here/setup_phase.py $mc/lib/tdm_c.lib $build/synth > /dev/null
+             sed -n '/^register/,/^(registers/p;/^Flow-through loops/,$p' $build/synth/setup_phase.txt ;;
     *) echo "unknown step $step"; exit 1 ;;
   esac
 done
