@@ -24,7 +24,11 @@ Phases 1 to 5 are checked per instruction class: the instruction words that agre
 each phase and on whether phase 3 follows phase 2 (SWAP and memory destinations take it). Each class has its own phase
 sequence and enable phases, and the nets that are constant for all its words are held constant in OpenSTA too, so
 paths that only exist for other instructions drop out (e.g. l_bus_d loading the ALU's output in phase 4 for SWAP while
-it feeds the ALU for others). Phase 0 fetches the next instruction and belongs to no class; looking back from it, the
+it feeds the ALU for others).
+
+Paths from the address latch (bus_a, open in phases 0 and 2) through the I/O page decode (a 13-input AND of address
+bits 15..3) are launched when the latch opens, not when the address arrives: a late address can't flip the decode
+unless it is in or crosses into page -1. This assumes no execution from I/O space; revisit if boot fetches from there. Phase 0 fetches the next instruction and belongs to no class; looking back from it, the
 previous instruction can be of any class. Values inside a flow-through loop depend on where the loop is cut.
 A flow-through path is timed with the enable-to-Q delay, not the (unmodelled) D-to-Q delay.
 
@@ -383,13 +387,39 @@ def main():
             ca += [f"set_case_analysis {vv} [get_pins L_sequencer_l_phase_next_output_port_{bit}/{pn}]"
                    for pn, vv in (("Q", b), ("QN", 1 - b)) if pn in master_pins[bit]]
         return ca
-    per_phase, switch = {}, {}
+    # The I/O page decode: the address latch (bus_a) passes the address through in phases 0 and 2, and the on-chip
+    # registers are selected by a 13-input AND of address bits 15..3. An address that settles late (e.g. the ALU still
+    # rippling) can't flip it unless it is in page -1 or crosses into it, which needs execution from I/O space in
+    # phase 0; reads of on-chip registers in phase 2 flip it, but with the address the latch opens with. So paths
+    # through the decode are launched when the latch opens, the others when the address arrives.
+    bus_a_grp = inst2grp.get("L_data_path_bus_a_0")
+    io_ca = []
+    for bit in (15, 14):
+        pins = latch_pins(netv, f"L_data_path_bus_a_{bit}") if f"LATCH L_data_path_bus_a_{bit} " in netv else {}
+        pn = next((q for q in ("Q", "QN") if pins.get(q) == f"bus_a[{bit}]"), None)
+        if pn is None:
+            io_ca = []
+            print("  note: bus_a outputs not found on the address latches; I/O decode paths timed from the address")
+            break
+        other = "QN" if pn == "Q" else "Q"
+        io_ca.append([f"set_case_analysis 0 [get_pins L_data_path_bus_a_{bit}/{pn}]"] +
+                     ([f"set_case_analysis 1 [get_pins L_data_path_bus_a_{bit}/{other}]"] if other in pins else []))
+    per_phase, switch, per_phase_noio = {}, {}, {}
     for ci, k in keys:
         mask = ALL if ci is None else cls[ci]["mask"]
         sfx = "" if ci is None else f"_c{ci}"
         consts = fixed(vals[k], mask)
         ca = phase_ca(k) + latch_ca(k, mask) + [f"set_case_analysis {v} [get_pins {drv}]" for n, (v, drv) in sorted(consts.items())]
         per_phase[(ci, k)], files[(ci, k)] = sta(ca, [g for g in groups if g != phase_grp], f"setup_phase_{k}{sfx}.tcl")
+        if io_ca and bus_a_grp in groups and k in (phases if ci is None else cls[ci]["ph"]).get(bus_a_grp, set()):
+            # the address latch open: its paths other than through the I/O page decode (an address bit held at 0
+            # blocks the 13-input AND); two bits in turn, so every other path from either is still seen
+            d = {}
+            for j, bca in enumerate(io_ca):
+                r, _ = sta(ca + bca, [bus_a_grp], f"setup_phase_{k}{sfx}_noio{j}.tcl")
+                for key, v in r.items():
+                    if key not in d or v[1] > d[key][1]: d[key] = v
+            per_phase_noio[(ci, k)] = d
         # switching sources: a net counts as fixed only if it holds the same constant on both sides of the edge (the
         # previous phase's final state and the state just after the switch; for the master, before and after it opens)
         pred = PRED if ci is None else cls[ci]["pred"]
@@ -489,6 +519,12 @@ def main():
                 da = min(da, close_abs(s_, k))           # later than its closing: that latch fails, reported there
                 start = max(opening(s_, k), da)
                 a = (start + delay, [f"{names[s_]}*"] + (chain if da > opening(s_, k) else []))
+                if s_ == bus_a_grp and (ci, k) in per_phase_noio:
+                    # through the I/O page decode: from the latch opening; other paths: from the address arrival
+                    a = (opening(s_, k) + delay, [f"{names[s_]}*"])
+                    if (e, s_) in per_phase_noio[(ci, k)]:
+                        late = start + per_phase_noio[(ci, k)][(e, s_)][1] - lat_src[s_]
+                        if late > a[0]: a = (late, [f"{names[s_]}*"] + (chain if da > opening(s_, k) else []))
             else:
                 n = phases_back(ci, k, s_)
                 if n is None: continue
