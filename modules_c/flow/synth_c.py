@@ -3,7 +3,8 @@
 Map Cpu.sv onto the option-C board cells with Yosys + ABC.
 
 usage: synth_c.py Cpu.sv tdm_c.lib OUTDIR
-  OUTDIR/wrappers.v   decoder / ALU slice / RS flop / MMU adder / mux replacements (DEC38, ALU_SLICE, RSL, ADD4, CMP7, MUX5X4)
+  OUTDIR/wrappers.v   decoder / ALU slice / RS flop / MMU adder / mux / clock gate replacements (DEC38, ALU_SLICE, RSL, ADD4,
+                      CMP7, MUX5X4, AND2)
   OUTDIR/latch_map.v  techmap of Yosys latches onto LATCH
   OUTDIR/synth.ys     the script; OUTDIR/mapped.json the result; OUTDIR/yosys.log
 """
@@ -70,6 +71,10 @@ if "module Mux5x4" in src:
     w += ["module Mux5x4 (" + ", ".join(f"input [3:0] d{k}" for k in range(5)) + ", "
           + ", ".join(f"input s{k}" for k in range(5)) + ", output [3:0] y);",
           "  MUX5X4 u0 (" + ", ".join(c) + ");", "endmodule", ""]
+# clock-gated latch enable: one AND2 with the clock on its last level, so ABC can't push the clock deeper into the
+# decode (an enable then closes one gate delay after the clock falls)
+if "module ClkGate" in src:
+    w += ["module ClkGate (input en, input clk, output y);", "  AND2 u0 (.A(en), .B(clk), .Y(y));", "endmodule", ""]
 open(os.path.join(out, "wrappers.v"), "w").write("\n".join(w))
 
 open(os.path.join(out, "latch_map.v"), "w").write("""// Yosys latch primitives -> LATCH (one bit of the 8-bit latch board)
@@ -95,6 +100,7 @@ dfflegalize -cell $_DLATCH_P_ x -cell $_DLATCH_PP1_ x
 techmap -map {out}/latch_map.v
 opt_clean
 abc -liberty {lib}
+opt_merge -share_all
 opt_clean
 setundef -zero
 stat -liberty {lib}

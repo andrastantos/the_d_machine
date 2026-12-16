@@ -503,7 +503,7 @@ class DataPath(Module):
         l_sp.latch_port <<= self.l_sp_ld
         l_r0.latch_port <<= self.l_r0_ld
         l_r1.latch_port <<= self.l_r1_ld
-        l_inst.latch_port <<= self.l_inst_ld | self.rst
+        l_inst.latch_port <<= self.l_inst_ld # includes reset, see Sequencer
         l_inst.reset_port <<= 0
 
         # Add MMU into the address path
@@ -635,6 +635,7 @@ class Sequencer(Module):
     l_r0_ld =         Output(logic)
     l_r1_ld =         Output(logic)
     l_inst_ld =       Output(logic)
+    inst_load =       Output(logic)
     l_interrupt_ld =  Output(logic)
 
 
@@ -706,7 +707,7 @@ class Sequencer(Module):
         # next phase has started changing its input. In the first half of a phase, while clk_n is low, the phase decode
         # settles, so the enables open glitch-free when clk_n rises.
         def gated(enable):
-            return and_gate(enable, self.clk_n)
+            return clk_gate(enable, self.clk_n)
 
         # State
         update_reg = Wire(logic)
@@ -898,7 +899,10 @@ class Sequencer(Module):
             phase5, 0,
         ))
 
-        self.l_inst_ld <<= gated(phase0)
+        # The instruction latch also loads the forced reset instruction: reset goes inside the clock gate, not after it,
+        # so the latch closes with the other gated enables (clocks run during reset)
+        self.l_inst_ld <<= gated(or_gate(phase0, self.rst))
+        self.inst_load <<= gated(phase0)
         # The ALU computes the next bus address one phase before it's used: the next PC in phase 5 and the operand in phase 1
         self.fetch_precheck <<= gated(phase5)
         self.operand_precheck <<= gated(phase1)
@@ -1141,6 +1145,23 @@ class Sequencer(Module):
         self.fetch_intdis <<= or_gate(l_intdis.output_port, l_int_cycle.output_port)
 
 
+class ClkGate(Module):
+    """A latch enable gated by a clock: y = en & clk, as one AND gate with the clock on its last level. Synthesis keeps
+    it as a cell (modules_c synth_c.py), so the logic mapper can't push the clock deeper into the decode: every gated
+    enable closes one gate delay after the clock falls."""
+    en = Input(logic)
+    clk = Input(logic)
+    y = Output(logic)
+
+    def body(self):
+        self.y <<= and_gate(self.en, self.clk)
+
+def clk_gate(en, clk):
+    g = ClkGate()
+    g.en <<= en
+    g.clk <<= clk
+    return g.y
+
 class Mux5x4(Module):
     """4 bits of a one-hot 5-way mux: y = d0 s0 | d1 s1 | d2 s2 | d3 s3 | d4 s4. One board (modules_c mux5x4): one
     5-product gate per bit, the selects shared by the four bits."""
@@ -1237,7 +1258,7 @@ class Mmu(Module):
 
     def body(self):
         l_mmu_ctrl = HighLatch()
-        l_mmu_ctrl.latch_port <<= and_gate(self.bus_wr, self.clk_n) # closes before the phase changes, see Sequencer
+        l_mmu_ctrl.latch_port <<= clk_gate(self.bus_wr, self.clk_n) # closes before the phase changes, see Sequencer
         l_mmu_ctrl.input_port <<= self.bus_d[15:1]
 
         mmu_offset = l_mmu_ctrl.output_port[14:8]
@@ -1365,7 +1386,7 @@ class IntCtrl(Module):
         l_interrupt.input_port <<= common_interrupt
         self.int_out <<= l_interrupt.output_port
 
-        l_int_en.latch_port <<= and_gate(self.bus_wr, self.clk_n) # closes before the phase changes, see Sequencer
+        l_int_en.latch_port <<= clk_gate(self.bus_wr, self.clk_n) # closes before the phase changes, see Sequencer
 
 
 
@@ -1502,7 +1523,7 @@ class Cpu(Module):
         sequencer.inst_field_opb <<= data_path.inst_field_opb
         sequencer.inst_field_opa <<= data_path.inst_field_opa
 
-        self.inst_load <<= sequencer.l_inst_ld
+        self.inst_load <<= sequencer.inst_load
 
 # We don't want to hack in a whole new back-end in Silicon to enable Spice generation.
 # For one, the actual code-gen is rather process-specific and second, this is not a very expandable way of dealing with things
