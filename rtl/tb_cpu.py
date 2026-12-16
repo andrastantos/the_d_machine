@@ -71,7 +71,7 @@ class Memory(GenericModule):
                 addr = int(self.bus_a.sim_value)
                 data = self.bus_d_wr.sim_value
                 if data is not None:
-                    data &= 0xffff
+                    data = int(data) & 0xffff # a plain int: the simulator's value type can't be inverted, which disasm_inst does when it fetches back
                     print(f"{now}: Writing MEM[0x{addr:04x}] = 0x{data:04x}")
                 else:
                     print(f"{now}: Writing MEM[0x{addr:04x}] = NONE")
