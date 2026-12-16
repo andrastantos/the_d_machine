@@ -157,3 +157,7 @@ fp-info-cache
 
 circuit_sims/**/*.net
 circuit_sims/**/*.plt
+
+# the characterized cell libraries (one folder per temperature corner) are kept in git
+!modules_c/lib/
+modules_c/lib/**/*.pre_qn
