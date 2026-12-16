@@ -976,7 +976,9 @@ class Sequencer(Module):
         #    ),
         #)
 
-        alu_b_is_zero_for_exec = or_gate(inst_is_INST_SWAP, and_gate(inst_is_INST_MOV, self.inst_field_d))
+        # B is zero when executing SWAP, MOV to memory and ISTAT (the status alone, to a register or to memory; the
+        # operand field only names the destination)
+        alu_b_is_zero_for_exec = or_gate(inst_is_INST_SWAP, and_gate(inst_is_INST_MOV, self.inst_field_d), inst_is_INST_ISTAT)
         alu_b_is_ref_for_exec = not_gate(alu_b_is_zero_for_exec)
         alu_b_is_mem_ref_for_exec = and_gate(alu_b_is_ref_for_exec, self.opb_is_mem_ref)
         alu_b_is_imm_ref_for_exec = and_gate(alu_b_is_ref_for_exec, opb_is_imm_ref)

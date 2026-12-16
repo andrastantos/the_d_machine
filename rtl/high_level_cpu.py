@@ -522,7 +522,7 @@ class Sequencer(Module):
             AluBSelect.immed,   # compute opb offset
             AluBSelect.zero,   # skip-cycle for SWAP only
             Select(
-                (self.inst_field_opcode == INST_SWAP) | ((self.inst_field_opcode == INST_MOV) & (self.inst_field_d)),
+                (self.inst_field_opcode == INST_SWAP) | ((self.inst_field_opcode == INST_MOV) & (self.inst_field_d)) | (self.inst_field_opcode == INST_ISTAT),
                 Select( # execute instruction
                     is_opb_mem_ref,
                     AluBSelect.l_bus_a,
