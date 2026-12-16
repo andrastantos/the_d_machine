@@ -9,6 +9,8 @@ usage: sta_run.py LIB WORKDIR [PERIOD_NS]
   clock nets driven by the same output (clk and clk_sel) load it together. The generator sets the period (unless PERIOD_NS is
   given), the high time and the rise/fall slews on clk, all at the load the clk net puts on it. Without the
   file, clk is an ideal 50 % clock with zero slew.
+  MEM_READ (default 400) is the memory's read time in ns: read data (bus_d_in) arrives at the latest that long after
+  the clk rise that starts the read phase (setup). For hold the data may change right at that rise (0 ns hold).
 
 Latch cells: EN->Q depends on the load on QN as well (Q is driven from QN inside the board). The library has LATCH
 (QN at a nominal load) and LATCH_QN<b> variants; every latch instance is swapped (replace_cell) to the smallest variant
@@ -27,6 +29,7 @@ STA = "/opt/asic_tools/opensta/bin/sta"
 lib, wd = sys.argv[1], sys.argv[2]
 cg_file = os.environ.get("CLOCK_GEN", os.path.join(os.path.dirname(os.path.abspath(lib)), "clock_gen.json"))
 cg = json.load(open(cg_file)) if os.path.exists(cg_file) else None
+MEM_READ = float(os.environ.get("MEM_READ", 400))
 P = float(sys.argv[3]) if len(sys.argv) > 3 else (cg["period"] if cg else 1000.0)
 
 def run(tcl, name):
@@ -125,6 +128,7 @@ loop_cuts = [f"set_disable_timing [get_cells {{{' '.join(rsl)}}}]"] if rsl else 
 t = [f"read_liberty {lib}", f"read_verilog {wd}/cpu_c_probe.v", "link_design Cpu"] + replace + clk_sdc + [
      "set_propagated_clock [all_clocks]",
      f"set_input_delay 0 -clock clk [delete_from_list [all_inputs] [get_ports {{{clock_ports}}}]]",
+     f"set_input_delay -max {MEM_READ} -clock clk [get_ports bus_d_in*]",
      "set_output_delay 0 -clock clk [all_outputs]",
      "set_false_path -from [get_ports {rst interrupts*}]"]
 # Pass 1 only needs paths launched by the phase register and the clock paths through the enable gating. The other
@@ -253,6 +257,7 @@ for k, (en, insts) in enumerate(sorted(groups.items())):
     t.append(f"set_clock_latency -source -min {Lmin:.2f} [get_clocks en_{k}]")
     clkinfo.append((f"en_{k}", p, len(insts), Lmin, Lmax))
 t += [f"set_input_delay 0 -clock vclk [delete_from_list [all_inputs] [get_ports {{{clock_ports} rst interrupts*}}]]",
+      f"set_input_delay -max {MEM_READ} -clock vclk [get_ports bus_d_in*]",       # memory read time; min stays 0
       "set_output_delay 0 -clock vclk [all_outputs]",
       "set_false_path -from [get_ports {rst interrupts*}]",
       'puts "WORST"', "report_checks -path_delay max -fields {fanout cap slew} -digits 1",

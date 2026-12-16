@@ -180,7 +180,9 @@ The detailed results below are at 25 °C (see Temperature corners for the others
 | `clk_2` | `sys_clk2` through its follower (`sys_clk2_ef`) | 15 pF | 66 / 308 | 18 / 9 ns |
 | `clk_sel` | the same follower as `clk` (`sys_clk1_ef`) | 318 pF (366 pF with `clk`) | 0 / 244 | 19 / 14 ns |
 
-Every clock goes through a follower, so its edges stay put as loads are added; at the light loads of `clk` and `clk_2` that costs a few ns of slew today. `clk` and `clk_sel` share `sys_clk1_ef`. `clk_sel` enables the early-decoded ALU controls (selects, command, inversions, carry-in). These latches are decoded from the next phase (the phase master) and open in the first half of the phase. That way the ALU starts at the phase change instead of when `clk_n` rises. Inputs arrive, and outputs are required, at the `clk` rising edge. `rst` and `interrupts` are asynchronous (false paths).
+Every clock goes through a follower, so its edges stay put as loads are added; at the light loads of `clk` and `clk_2` that costs a few ns of slew today. `clk` and `clk_sel` share `sys_clk1_ef`. `clk_sel` enables the early-decoded ALU controls (selects, command, inversions, carry-in). These latches are decoded from the next phase (the phase master) and open in the first half of the phase. That way the ALU starts at the phase change instead of when `clk_n` rises. Outputs are required at the `clk` rising edge. `rst` and `interrupts` are asynchronous (false paths).
+
+Memory: a read takes up to 400 ns. Read data (`bus_d_in`) arrives at the latest 400 ns after the `clk` rise that starts the read phase (setup; `MEM_READ=ns` overrides it). The memory doesn't hold the previous data, so for hold the bus may change right at that rise (0 ns hold). The 400 ns count from the phase start, not from when the address reaches the memory, and apply in every phase, also those without a read.
 
 ### Two-pass STA (`build/synth/sta_report.txt`)
 
@@ -209,8 +211,8 @@ Result: worst slack **+34.6 ns**, with no flow-through loops.
 | Register | Phase | Slack | Path |
 |---|---|---|---|
 | `skip` | 4 | +34.6 ns | condition, from a latch loaded in the phase before |
-| `block_operand` | 1 | +50.4 ns | operand address through the ALU carry chain, then the MMU limit compare |
-| `inst` | 0 | +60.1 ns | memory read data (memory timing not modelled yet) |
+| `block_operand` | 1 | +47.7 ns | the instruction word from memory (400 ns into phase 0) through the open `inst` latch, the early decode of the ALU controls, the ALU carry chain and the MMU limit compare |
+| `inst` | 0 | +57.4 ns | the instruction word from memory, 400 ns into the phase: memory could take up to about 457 ns |
 | `bus_d_out` | 0, 2 | +72.8 ns | |
 | `block_fetch` | 5 | +88.8 ns | next PC through the ALU carry chain, then the MMU limit compare |
 
@@ -223,7 +225,7 @@ The early-decoded latches on `clk_sel` are also checked against the end of the f
 Two pessimisms remain:
 
 - **`bus_a`:** the check takes `bus_a`'s address as arriving at up to 439 ns in phases 0 and 2. It assumes the early-decoded controls switch at the phase start, while per instruction they compute the same address as the phase before. It can't yet express "the same value across the edge, for each instruction word".
-- **Memory timing:** the `bus_a` → `bus_d_in` paths have zero memory delay.
+- **Memory:** read data arrives at 400 ns in every phase, also where nothing is read (e.g. `bus_d_out` in phase 4 from `bus_d_in`, +73.7 ns).
 
 ### Hold (`build/synth/hold_phase.txt`)
 
@@ -231,19 +233,21 @@ Two pessimisms remain:
 - `hold_phase.py` evaluates every enable in the mapped netlist for each value of the phase register, with all other latch outputs unknown. That gives the phases in which each latch group can open, matching the RTL (`pc` in phases 1 and 5, `r0`/`r1`/`sp` in 5, `alu_result` in 0, 3 and 4, …).
 - A latch closing at the end of phase p is then checked only against sources open in phase p, or in the next phase from when they open. In earlier netlists this cleared `r0`, `r1` and `sp` from `alu_result` (−9 ns in pass 2): `alu_result` next opens 276 ns into phase 0.
 - Early-decoded (first-half) destinations are checked per phase, with the phase master held at that phase.
-- **Result:** worst slack **+11.5 ns** (the phase register from the phase master, both open in phase 0). From the inputs, the smallest margin is +25.1 ns (`bus_d_out` from `bus_d_in`, with memory hold time assumed zero). It was −0.2 ns while `l_bus_d`'s enable closed at 39.6 ns. First-half latches clear the second-half sources of their phase by 26 ns or more: `clk` falls 6.5 ns before `clk_n` rises.
+- **Result:** worst slack **+11.5 ns** (the phase register from the phase master, both open in phase 0). From the inputs, the smallest margin is +25.1 ns (`bus_d_out` from `bus_d_in`, with the memory's data changing right at the `clk` rise). It was −0.2 ns while `l_bus_d`'s enable closed at 39.6 ns. First-half latches clear the second-half sources of their phase by 26 ns or more: `clk` falls 6.5 ns before `clk_n` rises.
 
 ### Temperature corners (`build/synth_<C>C/`)
 
 The 25 °C mapping, timed with each corner's library and clocks (`flow/run_all.sh corners`):
 
-| Corner | Setup (phase-aware) | Two-pass | `block_operand` | `block_fetch` | Hold | Decode settle margin |
-|---|---|---|---|---|---|---|
-| −25 °C | **+14.8 ns** (`skip`) | −1.8 ns | +17.6 ns | +50.3 ns | +14.2 ns (`bus_a` from its own enable group) | 94 ns |
-| 0 °C | +27.0 ns (`skip`) | +10.8 ns | +38.4 ns | +74.9 ns | +12.6 ns | 100 ns |
-| 25 °C | +34.6 ns (`skip`) | +18.7 ns | +50.4 ns | +88.8 ns | +11.5 ns | 104 ns |
-| 70 °C | +39.6 ns (`skip`) | +24.0 ns | +59.2 ns | +93.7 ns | +10.5 ns | 109 ns |
-| 125 °C | +36.5 ns (`skip`) | +21.7 ns | +54.5 ns | +80.8 ns | +8.8 ns | 109 ns |
+| Corner | Setup (phase-aware) | Two-pass | `block_operand` | `block_fetch` | `inst` from memory | Hold | Decode settle margin |
+|---|---|---|---|---|---|---|---|
+| −25 °C | **+14.8 ns** (`skip`) | −1.8 ns | +17.6 ns | +50.3 ns | +56.1 ns | +14.2 ns (`bus_a` from its own enable group) | 94 ns |
+| 0 °C | +27.0 ns (`skip`) | +10.8 ns | +38.4 ns | +74.9 ns | +56.8 ns | +12.6 ns | 100 ns |
+| 25 °C | +34.6 ns (`skip`) | +18.7 ns | +47.7 ns (from memory) | +88.8 ns | +57.4 ns | +11.5 ns | 104 ns |
+| 70 °C | +39.6 ns (`skip`) | +24.0 ns | +52.9 ns (from memory) | +93.7 ns | +58.2 ns | +10.5 ns | 109 ns |
+| 125 °C | +36.5 ns (`skip`) | +21.7 ns | +47.5 ns (from memory) | +80.8 ns | +57.2 ns | +8.8 ns | 109 ns |
+
+With a 400 ns memory read (see Timing). At 0 °C and below, `block_operand` is limited by its ALU path rather than by memory.
 
 - Every corner passes setup and hold at 500 ns. The two-pass check fails by 1.8 ns at −25 °C, but it is the pessimistic one: the phase-aware check passes there.
 - Cold is the slow corner: the gates' inverting stages and the latch's `Q` slow down. −25 °C is a margin target rather than an operating point.
@@ -254,5 +258,5 @@ The 25 °C mapping, timed with each corner's library and clocks (`flow/run_all.s
 ## Next steps
 
 - Recognize nets that keep their value across a phase change for each instruction word, to remove the `bus_a` pessimism.
-- Memory timing on the `bus_a` → `bus_d_in` paths (currently zero).
+- Memory timing from the address: the 400 ns read time counts from the phase start, not from when the physical address reaches the memory, and applies in every phase.
 - Decide the transistor budget for `latch8` and the slice boards.
