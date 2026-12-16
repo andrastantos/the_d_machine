@@ -5,7 +5,7 @@ Two-pass OpenSTA run on the option-C netlist.
 usage: sta_run.py LIB WORKDIR [PERIOD_NS]
   WORKDIR has cpu_c.v, cpu_c_probe.v, en_probes.json (post.py).
   CLOCK_GEN (default LIB's folder/clock_gen.json, from clockgen.py) describes the clock generator; CLK_PHASE
-  (default sys_clk1) names the output that drives clk, CLK_N_PHASE (default sys_clk5) the one that drives clk_n, CLK_2_PHASE (default sys_clk2) clk_2. The generator sets the period (unless PERIOD_NS is
+  (default sys_clk1) names the output that drives clk, CLK_N_PHASE (default sys_clk5_ef, a follower on sys_clk5) the one that drives clk_n, CLK_2_PHASE (default sys_clk2) clk_2. The generator sets the period (unless PERIOD_NS is
   given), the high time and the rise/fall slews on clk, all at the load the clk net puts on it. Without the
   file, clk is an ideal 50 % clock with zero slew.
 
@@ -44,7 +44,7 @@ netv = open(os.path.join(wd, "cpu_c.v")).read()
 has_clk_n = re.search(r"^\s*input\s+clk_n\s*;", netv, re.M) is not None
 clocks = {"clk": os.environ.get("CLK_PHASE", "sys_clk1")}
 if has_clk_n:
-    clocks["clk_n"] = os.environ.get("CLK_N_PHASE", "sys_clk5")
+    clocks["clk_n"] = os.environ.get("CLK_N_PHASE", "sys_clk5_ef")   # through a follower: it drives every gated enable
 if re.search(r"^\s*input\s+clk_2\s*;", netv, re.M):
     clocks["clk_2"] = os.environ.get("CLK_2_PHASE", "sys_clk2")
 if re.search(r"^\s*input\s+clk_sel\s*;", netv, re.M):  # the early-decoded controls' enable: a follower on clk's output

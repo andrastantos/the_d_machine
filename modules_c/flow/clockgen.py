@@ -10,7 +10,8 @@ alone at 25, -25 and 125 C and reports its frequency over 300 us). The divider a
 same load on all eight outputs, for each load in LOADS.
 
 Followers (FOLLOWERS): an NPN emitter follower with a Schottky diode back to the output (Q3/D2 of
-circuit_sims/bjt/high_load_buf.asc; Q55/D14 on sys_clk1 in the schematic, net <output>_ef, else added here), as a
+circuit_sims/bjt/high_load_buf.asc; in the schematic Q55-Q62/D14-D21, one on every output, net <output>_ef,
+else added here), as a
 push-pull driver for heavy loads. It is characterized as an
 extra output "<output>_ef" over LOADS, with the output itself at FOLLOWER_BASE_PF and the other outputs unloaded.
 
@@ -33,7 +34,7 @@ LOADS = [0, 30, 100, 300]           # pF on every sys_clk output
 OSC = {"Q6", "Q7", "Q8", "Q9", "D2", "D13", "R5", "R6", "R7", "R8", "R12", "R48", "R49", "R50", "R52", "R53",
        "L1", "C2", "C3", "C4", "C5", "R51"}
 PHASES = [f"sys_clk{k}" for k in range(1, 9)]
-FOLLOWERS = ["sys_clk1"]
+FOLLOWERS = [f"sys_clk{k}" for k in range(1, 9)]   # every output has one (sys_clkN_ef, drawn in the schematic); sys_clk1_ef drives clk_sel, sys_clk5_ef clk_n
 FOLLOWER_BASE_PF = 50
 
 def netlist():
