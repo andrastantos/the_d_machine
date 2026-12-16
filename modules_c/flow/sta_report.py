@@ -12,7 +12,7 @@ for name, c in src.items():
 log = open(os.path.join(wd, "pass2.log")).read()
 sec = log[log.find("ENDPOINTS"):log.find("HOLD")]
 worst = {}
-for ep, req, act, slack in re.findall(r"^(\S+)\s+\((?:LATCH|output)\)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)", sec, re.M):
+for ep, req, act, slack in re.findall(r"^(\S+)\s+\((?:LATCH\w*|output)\)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)", sec, re.M):
     reg = re.sub(r"_\d+_?$", "", ep.replace("/D", "")).rstrip("_")
     reg = re.sub(r"\[\d+\]$", "", reg)
     s = float(slack)
@@ -25,7 +25,7 @@ for reg, (s, ep, req, act) in sorted(worst.items(), key=lambda kv: kv[1][0]):
 
 hold = log[log.find("HOLD"):log.find("TNS")]
 hw = {}
-for ep, slack in re.findall(r"^(\S+)\s+\((?:LATCH|output)\)\s+[-\d.]+\s+[-\d.]+\s+([-\d.]+)", hold, re.M):
+for ep, slack in re.findall(r"^(\S+)\s+\((?:LATCH\w*|output)\)\s+[-\d.]+\s+[-\d.]+\s+([-\d.]+)", hold, re.M):
     reg = re.sub(r"_\d+_?$", "", ep.replace("/D", "")).rstrip("_")
     reg = re.sub(r"\[\d+\]$", "", reg)
     s_, n = hw.get(reg, (1e9, 0))

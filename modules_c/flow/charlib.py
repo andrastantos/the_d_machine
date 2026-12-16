@@ -18,6 +18,9 @@ VCC = 3.3
 VTH, VLO, VHI = 0.5 * VCC, 0.2 * VCC, 0.8 * VCC
 SLEWS = [5, 15, 40, 100]          # ns, 20-80 %
 LOADS = [3, 10, 30, 100, 300]     # pF
+LATCH_LOADS = LOADS + [700]       # latch outputs drive whole control buses (up to ~650 pF)
+QN_BUCKETS = [30, 100, 300]       # pF on QN while Q's arcs are measured (Q is driven from QN inside the latch)
+Q_NOMINAL = 100                   # pF on Q while QN's arcs are measured (Q's load hardly affects QN)
 T1, T2, TEND = 100.0, 700.0, 1300.0
 WIRE_PF = 3.0                     # board trace + edge connector + backplane share, added to every input pin
 
@@ -177,27 +180,44 @@ def char_latch(bdir):
     res = {}
     # EN -> Q: D held high, Q starts low (S=0). First EN pulse loads the 1, second... we need Q low first:
     # sequence: EN high with D=0 until 50 ns (Q=0), EN low, D->1 at 150, EN rises at T1+..., falls; D->0, EN rises again.
-    tabs = {"Q": {"cell_rise": [], "cell_fall": [], "rise_transition": [], "fall_transition": []},
-            "QN": {"cell_rise": [], "cell_fall": [], "rise_transition": [], "fall_transition": []}}
-    print("latch8: EN->Q", flush=True)
+    # Q is driven from QN inside the latch, so Q's delay depends on QN's load as much as on its own: Q's arcs are
+    # measured with QN at each of QN_BUCKETS (libgen.py writes one cell per bucket, sta_run.py picks the cell by the
+    # QN load in the netlist); QN's arcs with Q at Q_NOMINAL.
+    kinds = ("cell_rise", "cell_fall", "rise_transition", "fall_transition")
+    qtabs = {b: {k: [] for k in kinds} for b in QN_BUCKETS}
+    qntab = {k: [] for k in kinds}
+    def run(s, ld):
+        full = s / 0.6
+        en = [(0, VCC), (40, VCC), (41, 0)] + ramp(300, s, True) + ramp(600, s, False) + ramp(900, s, True) + ramp(1200, s, False)
+        d = [(0, 0), (150, 0), (151, VCC), (750, VCC), (751, 0)]
+        t, w = sim(body, {**others, "s": 0}, {"en": en, "d0": d}, ["q0", "qn0"], ld, name="lat", tend=1450)
+        ten = crossings(t, w["en"], VTH)
+        tin1 = [x[0] for x in ten if 200 < x[0] < 400][0]
+        tin2 = [x[0] for x in ten if 800 < x[0] < 1000][0]
+        out = {}
+        for node in ("q0", "qn0"):
+            e1 = edge(t, w[node], 300 - full, 595); e2 = edge(t, w[node], 900 - full, 1195)
+            got = {e1[1]: (e1[0] - tin1, e1[2]), e2[1]: (e2[0] - tin2, e2[2])}
+            out[node] = {kd: round(got[do][0], 3) for do, kd in (("r", "cell_rise"), ("f", "cell_fall"))}
+            out[node].update({kt: round(got[do][1], 3) for do, kt in (("r", "rise_transition"), ("f", "fall_transition"))})
+        return out
+    print("latch8: EN->Q, EN->QN", flush=True)
     for s in SLEWS:
-        rows = {o: {k: [] for k in tabs[o]} for o in tabs}
-        for c in LOADS:
-            full = s / 0.6
-            en = [(0, VCC), (40, VCC), (41, 0)] + ramp(300, s, True) + ramp(600, s, False) + ramp(900, s, True) + ramp(1200, s, False)
-            d = [(0, 0), (150, 0), (151, VCC), (750, VCC), (751, 0)]
-            t, w = sim(body, {**others, "s": 0}, {"en": en, "d0": d}, ["q0", "qn0"], {"q0": c, "qn0": c}, name="lat", tend=1450)
-            ten = crossings(t, w["en"], VTH)
-            tin1 = [x[0] for x in ten if 200 < x[0] < 400][0]
-            tin2 = [x[0] for x in ten if 800 < x[0] < 1000][0]
-            for o, node in (("Q", "q0"), ("QN", "qn0")):
-                e1 = edge(t, w[node], 300 - full, 595); e2 = edge(t, w[node], 900 - full, 1195)
-                got = {e1[1]: (e1[0] - tin1, e1[2]), e2[1]: (e2[0] - tin2, e2[2])}
-                for do, kd, kt in (("r", "cell_rise", "rise_transition"), ("f", "cell_fall", "fall_transition")):
-                    rows[o][kd].append(round(got[do][0], 3)); rows[o][kt].append(round(got[do][1], 3))
-        for o in tabs:
-            for k in tabs[o]: tabs[o][k].append(rows[o][k])
-    res["en_q"] = {o: {"related": "EN", "sense": "rising_edge", "slews": SLEWS, "loads": LOADS, **tabs[o]} for o in tabs}
+        rows = {b: {k: [] for k in kinds} for b in QN_BUCKETS}
+        qnrow = {k: [] for k in kinds}
+        for c in LATCH_LOADS:
+            for b in QN_BUCKETS:
+                r = run(s, {"q0": c, "qn0": b})["q0"]
+                for k in kinds: rows[b][k].append(r[k])
+            r = run(s, {"q0": Q_NOMINAL, "qn0": c})["qn0"]
+            for k in kinds: qnrow[k].append(r[k])
+        for b in QN_BUCKETS:
+            for k in kinds: qtabs[b][k].append(rows[b][k])
+        for k in kinds: qntab[k].append(qnrow[k])
+    arc = lambda tab: {"related": "EN", "sense": "rising_edge", "slews": SLEWS, "loads": LATCH_LOADS, **tab}
+    res["en_q"] = {"Q": arc(qtabs[100]), "QN": arc(qntab)}          # LATCH: QN up to 100 pF
+    res["en_q_by_qn"] = {str(b): arc(qtabs[b]) for b in QN_BUCKETS}  # LATCH_QN<b>
+    res["qn_buckets"], res["q_nominal"] = QN_BUCKETS, Q_NOMINAL
     # S -> Q (preset): Q low, S pulses
     print("latch8: S->Q", flush=True)
     for o, node in (("Q", "q0"), ("QN", "qn0")):
@@ -347,7 +367,10 @@ if __name__ == "__main__":
     }
     for k, f in jobs.items():
         if only and k not in only: continue
+        old = char.get(k, {})
         char[k] = f()
+        if "caps_ss" in old and not {"aoi32", "nand2", "dec38", "latch8"} <= set(only or jobs):
+            char[k]["caps"], char[k]["caps_ss"] = old["caps"], old["caps_ss"]   # keep the large-signal caps (update_caps)
         json.dump(char, open(fn, "w"), indent=1)
     if not only or {"aoi32", "nand2", "dec38", "latch8"} <= set(only):
         update_caps(bdir, char)

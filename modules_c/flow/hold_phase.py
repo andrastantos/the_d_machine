@@ -230,14 +230,14 @@ def main():
         for blk in r2.split("PAIR ")[1:]:
             head, body = blk.split("\n", 1)
             dn, sn = head.split()
-            for ep, req, arr, slack in re.findall(r"^(\S+)/D \(LATCH\)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)", body, re.M):
+            for ep, req, arr, slack in re.findall(r"^(\S+)/D \(LATCH\w*\)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)", body, re.M):
                 fh_arr[(ep, rev[sn], p)] = (float(req), float(arr))
     rows = []
     for blk in r.split("PAIR ")[1:]:
         head, body = blk.split("\n", 1)
         dn, sn = head.split()
         dst, s_ = rev[dn], rev.get(sn, sn)
-        for ep, req, arr, slack in re.findall(r"^(\S+)/D \(LATCH\)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)", body, re.M):
+        for ep, req, arr, slack in re.findall(r"^(\S+)/D \(LATCH\w*\)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)", body, re.M):
             req, arr, slack = float(req), float(arr), float(slack)
             if s_ == "@inputs":
                 rows.append((slack, slack, ep, "inputs", "pass-2 check"))

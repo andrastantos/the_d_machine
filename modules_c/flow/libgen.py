@@ -108,9 +108,20 @@ class Lib:
         caps = {k: v[0] for k, v in L["caps"].items()}
         sh = L["constraints"]
         en_share = caps["en"] / 8      # one bit's share of the board's EN load (8 PNP bases + the EN inverter)
+        # Q is driven from QN inside the board, so EN->Q depends on QN's load too. LATCH is timed with QN at the middle
+        # bucket; LATCH_QN<b> with QN at bucket b (sta_run.py swaps each instance to the cell for its QN load).
+        variants = [("LATCH", L["en_q"]["Q"])]
+        mid = str(L.get("q_nominal", 100))
+        for b, arc in L.get("en_q_by_qn", {}).items():
+            if b != mid: variants.append((f"LATCH_QN{b}", arc))
+        for cell, q_arc in variants:
+            self.latch_cell(L, caps, sh, en_share, cell, q_arc)
+
+    def latch_cell(self, L, caps, sh, en_share, cell, q_arc):
         s = ["  /* One bit of the 8-bit latch board, as a flip-flop for STA (see the file header).",
-             "     Board: Q = D EN + Q /EN + D Q + S; QN = NOT Q. EN and S are common to the 8 bits of a board. */",
-             "  cell (LATCH) {", "    area : 0.125;",
+             "     Board: Q = D EN + Q /EN + D Q + S; QN = NOT Q. EN and S are common to the 8 bits of a board.",
+             f"     EN->Q timed with QN loaded {cell[8:] or L.get('q_nominal', 'like Q')} pF. */",
+             f"  cell ({cell}) {{", "    area : 0.125;",
              '    ff (IQ, IQN) {', '      clocked_on : "EN";', '      next_state : "D";', '      preset : "S";', "    }"]
         s += self.pin_in("D", caps["d0"], [
             "      timing () {", '        related_pin : "EN";', "        timing_type : setup_rising;",
@@ -123,7 +134,7 @@ class Lib:
         s += self.pin_in("S", caps["s"])
         for o, f, pre in (("Q", "IQ", "rise"), ("QN", "IQN", "fall")):
             s += [f"    pin ({o}) {{", "      direction : output;", f'      function : "{f}";']
-            s += self.timing(L["en_q"][o], "EN", None, "rising_edge")
+            s += self.timing(q_arc if o == "Q" else L["en_q"][o], "EN", None, "rising_edge")
             s += self.timing(L["s_" + o], "S", "positive_unate" if o == "Q" else "negative_unate", "preset", only=pre)
             s += ["    }"]
         s += ["  }"]

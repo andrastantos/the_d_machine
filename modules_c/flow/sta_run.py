@@ -10,6 +10,10 @@ usage: sta_run.py LIB WORKDIR [PERIOD_NS]
   given), the high time and the rise/fall slews on clk, all at the load the clk net puts on it. Without the
   file, clk is an ideal 50 % clock with zero slew.
 
+Latch cells: EN->Q depends on the load on QN as well (Q is driven from QN inside the board). The library has LATCH
+(QN at a nominal load) and LATCH_QN<b> variants; every latch instance is swapped (replace_cell) to the smallest variant
+whose QN load covers the one in the netlist. The choices are in WORKDIR/latch_qn.json.
+
 Pass 1: clocks clk and clk_n on their ports (propagated). Report when every latch enable net (probe port) falls,
         i.e. when that latch closes: through clk_n for enables gated by it, else through clk. For gated enables
         also report when the decode in front of the gate settles, which must be before clk_n rises.
@@ -39,6 +43,25 @@ def interp(xs, ys, x):
             return ys[k - 1] + (ys[k] - ys[k - 1]) * (x - xs[k - 1]) / (xs[k] - xs[k - 1])
 
 probes = json.load(open(os.path.join(wd, "en_probes.json")))      # port name -> bit id
+# ---------------- latch variants by QN load ----------------
+libtxt = open(lib).read()
+qn_cells = sorted((int(b), c) for b, c in re.findall(r"EN->Q timed with QN loaded (\d+) pF\. \*/\n\s*cell \((\w+)\)", libtxt))
+replace = []
+if len(qn_cells) > 1:
+    netv0 = open(os.path.join(wd, "cpu_c.v")).read()
+    qn = {i: dict(re.findall(r"\.(\w+)\(([^)]*)\)", c)).get("QN") for i, c in re.findall(r"^\s*LATCH (\S+) \((.*?)\);", netv0, re.M)}
+    out = run(f"read_liberty {lib}\nread_verilog {wd}/cpu_c.v\nlink_design Cpu\n" +
+              "\n".join(f'puts "QN {i}"\nreport_net -digits 2 {n}' for i, n in qn.items() if n), "latch_qn")
+    choice = {i: (qn_cells[0][1], 0.0) for i, n in qn.items() if not n}    # QN unconnected
+    for i, body in re.findall(r"QN (\S+)\n(.*?)(?=QN |\Z)", out, re.S):
+        c = float(re.search(r"Total capacitance:\s*([\d.]+)", body).group(1))
+        cell = next((cl for b, cl in qn_cells if c <= b), qn_cells[-1][1])
+        if c > qn_cells[-1][0]:
+            print(f"warning: {i} QN drives {c:.0f} pF, above the largest characterized {qn_cells[-1][0]} pF: Q is slower than timed")
+        choice[i] = (cell, c)
+    json.dump({i: {"cell": cl, "qn_pf": round(c, 1)} for i, (cl, c) in sorted(choice.items())},
+              open(os.path.join(wd, "latch_qn.json"), "w"), indent=1)
+    replace = [f"replace_cell {i} {cl}" for i, (cl, c) in sorted(choice.items()) if cl != "LATCH"]
 # ---------------- clock sources ----------------
 # clk rises at 0. clk_n, if the design has it, is placed relative to clk as the generator makes them.
 netv = open(os.path.join(wd, "cpu_c.v")).read()
@@ -99,7 +122,7 @@ loop_cuts = [f"set_disable_timing [get_cells {{{' '.join(rsl)}}}]"] if rsl else 
 # For each enable net (probe port): when it closes (its falling edge), through clk_n for enables gated by it, else
 # through the decode of the phase register. For gated enables also when the decode in front of the gate has settled
 # after the phase change, which must be before clk_n rises and opens the gate.
-t = [f"read_liberty {lib}", f"read_verilog {wd}/cpu_c_probe.v", "link_design Cpu"] + clk_sdc + [
+t = [f"read_liberty {lib}", f"read_verilog {wd}/cpu_c_probe.v", "link_design Cpu"] + replace + clk_sdc + [
      "set_propagated_clock [all_clocks]",
      f"set_input_delay 0 -clock clk [delete_from_list [all_inputs] [get_ports {{{clock_ports}}}]]",
      "set_output_delay 0 -clock clk [all_outputs]",
@@ -212,7 +235,7 @@ for inst, en in re.findall(r"^\s*LATCH (\S+) \(.*?\.EN\(([^)]+)\)", net, re.M):
     groups.setdefault(en, []).append(inst)
 bit2probe = {(b if isinstance(b, str) else f"n{b}"): p for p, b in probes.items()}
 clkinfo = []
-t = [f"read_liberty {lib}", f"read_verilog {wd}/cpu_c.v", "link_design Cpu",
+t = [f"read_liberty {lib}", f"read_verilog {wd}/cpu_c.v", "link_design Cpu"] + replace + [
      f"create_clock -name vclk -period {P}"] + loop_cuts
 for k, (en, insts) in enumerate(sorted(groups.items())):
     p = bit2probe.get(en, en)

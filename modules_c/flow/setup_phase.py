@@ -257,7 +257,7 @@ def main():
         for blk in r.split("FROM ")[1:]:
             head, body = blk.split("\n", 1)
             s_ = rev.get(head.strip(), head.strip())
-            for ep, req, arr in re.findall(r"^(\S+)/D \(LATCH\)\s+([-\d.]+)\s+([-\d.]+)\s+[-\d.]+", body, re.M):
+            for ep, req, arr in re.findall(r"^(\S+)/D \(LATCH\w*\)\s+([-\d.]+)\s+([-\d.]+)\s+[-\d.]+", body, re.M):
                 d[(ep, s_)] = (float(req), float(arr))
         return d
     lat_src = {en: closing(en) for en in groups}
