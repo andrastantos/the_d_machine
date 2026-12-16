@@ -201,9 +201,14 @@ for p, v in raw.items():
         lat[p] = {"fall_max": v["close_clk_n_max"] - P, "fall_min": v["close_clk_n_min"] - P,
                   "settle": v.get("settle_max", float("nan"))}
         opens = [v[k] for k in v if k.startswith("open_") and k.endswith("_min")]
-        lat[p].update(early(v))
-        if "early_open_min" in lat[p]:
-            opens.append(lat[p]["early_open_min"])
+        # a path from a first-half latch (e.g. bus_a's early-decoded phase term, or av through bus_wr) only changes the
+        # decode: the enable's last gate ANDs it with the clock term, which is low in the first half. It counts as the
+        # decode settling (to be done before the clock term rises), not as the enable opening early.
+        e = early(v)
+        if "early_open_max" in e:
+            lat[p]["settle"] = max(x for x in (lat[p]["settle"], e["early_open_max"], e.get("early_close_max", 0.0))
+                                   if x == x)
+            lat[p]["settle_first_half"] = max(e["early_open_max"], e.get("early_close_max", 0.0))
         if opens:
             lat[p]["rise_min"] = min(opens)  # absolute, after the clk rise that starts the phase
     elif "close_clk_max" in v:          # buffered clk: a first-half latch, timed like the phase register as a flop
@@ -220,13 +225,13 @@ for p, v in raw.items():
         lat[p] = {"fall_max": v.get("close_phase_max", 0.0), "fall_min": v.get("close_phase_min", 0.0)}
 print("enable nets: closing (fall) time relative to the clk rise that ends the phase, ns [min, max]")
 if has_clk_n:
-    print(f"  gated enables must have settled before clk_n rises at {src['clk_n']['rise']:.1f} ns")
+    print(f"  gated enables must have settled before their clock term opens them (clk_n rises at {src['clk_n']['rise']:.1f} ns)")
 for p, v in sorted(lat.items(), key=lambda kv: -kv[1]["fall_max"]):
     extra = (f"   only through a first-half latch: opens {v['early_open_min']:.1f}-{v['early_open_max']:.1f}, "
              f"closes {v['early_close_min']:.1f}-{v['early_close_max']:.1f} into the next phase" if gated[p] == "early" else
-             f"   decode settles {v['settle']:7.1f}, margin {src['clk_n']['rise'] - v['settle']:6.1f}" +
-             (f"; also opened early {v['early_open_max']:.1f}, closing {v['early_close_max']:.1f} into the next phase"
-              if "early_open_max" in v else "") if gated[p]
+             f"   decode settles {v['settle']:7.1f}, opens {v.get('rise_min', float('nan')):6.1f}, margin "
+             f"{v.get('rise_min', src['clk_n']['rise']) - v['settle']:6.1f}" +
+             (f" (through a first-half latch {v['settle_first_half']:.1f})" if "settle_first_half" in v else "") if gated[p]
              else f"   buffered clk: opens {v['rise_min']:.1f}-{v['rise_max']:.1f}, closes {v['close_min']:.1f}-{v['close_max']:.1f}"
              if gated[p] is None else "   NOT gated by clk_n")
     print(f"  {p:14s} {v['fall_min']:7.1f} {v['fall_max']:7.1f}{extra}")
