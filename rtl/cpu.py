@@ -797,6 +797,16 @@ class Sequencer(Module):
         #  l_phase_next.input_port <<= and_gate(repeat(~phase5 | wait_state, 3), (phase + phase_increment)[2:0])
         l_phase_next.input_port <<= and_gate(repeat(~phase5, 3), (phase + phase_increment)[2:0])
 
+        # Early decode: signals decoded from the *next* phase (the phase master, l_phase_next) during the second half of
+        # the previous phase, and held in latches that are open while clk is high, i.e. in the first half of the phase
+        # they are for. Their inputs come from latches that only change while clk_n is high (the phase master, l_inst,
+        # l_skip, ...), so the pair acts as a master-slave flop: the signal changes once, at the start of the phase,
+        # instead of rippling (and glitching) through the phase decode after the phase changes. Used for the ALU
+        # controls, and for everything that must not glitch while a phase starts: the address latch's phase term
+        # (it opens with clk_2, before the phase decode settles) and the MMU's bus requests (they set an RS flop).
+        next_phase_decoder = Board_OneHotDecode()
+        next_phase_decoder.input_port <<= l_phase_next.output_port
+
         update_mem <<= or_gate(
             # Swap always updates mem
             inst_is_INST_SWAP,
@@ -836,8 +846,12 @@ class Sequencer(Module):
 
         # Reads that would be access violations are never started (see Mmu). The blocking signals are latched in the preceding
         # phase, so they are stable when the phase starts and the strobe doesn't glitch.
-        self.fetch_req <<= (~self.rst) & phase0 & not_serve_interrupt
-        self.operand_req <<= (~self.rst) & phase2 & self.opb_is_mem_ref
+        # The requests set the MMU's access-violation RS flop (with the blocking signals), so they are decoded early: a
+        # glitch of the phase decode while the phase changes (e.g. 1 -> 2 passing through 0 or 3) would set it.
+        # serve_interrupt only changes in the second half of phase 5 (l_interrupt) and in phase 1 (l_intdis_prev), and
+        # opb_is_mem_ref in phase 0 (l_inst), so both are steady while their early latch is open.
+        self.fetch_req <<= (~self.rst) & early(and_gate(next_phase_decoder.decode(0), not_serve_interrupt), self.clk)
+        self.operand_req <<= (~self.rst) & early(and_gate(next_phase_decoder.decode(2), self.opb_is_mem_ref), self.clk)
         # Ungated: it only switches at the start of phases 1 and 5, while the address latch is closed
         self.fetch_side <<= or_gate(phase5, phase0)
         self.bus_rd <<= (~self.rst) & SelectOne(
@@ -851,15 +865,11 @@ class Sequencer(Module):
 
         # The address latch passes the address through to the memory, so it must open early in phases 0 and 2, not only
         # when clk_n rises. clk_2 | clk_n is high from about 70 ns after clk rises until clk_n falls: the latch opens
-        # early and still closes with the others, before the phase changes.
-        self.l_bus_a_ld <<= and_gate(SelectOne(
-            phase0, 1,
-            phase1, 0,
-            phase2, 1,
-            phase3, 0,
-            phase4, 0,
-            phase5, 0,
-        ), or_gate(self.clk_n, self.clk_2))
+        # early and still closes with the others, before the phase changes. The phase term is decoded early: the phase
+        # decode settles after clk_2 rises, which would leave the latch open for a few ns at the start of phases 1 and
+        # 3/4 (or open it while the phase bits change).
+        self.l_bus_a_ld <<= clk_gate(early(or_gate(next_phase_decoder.decode(0), next_phase_decoder.decode(2)), self.clk),
+                                     or_gate(self.clk_n, self.clk_2))
 
         self.l_bus_d_ld <<= gated(SelectOne(
             phase0, 1,
@@ -995,18 +1005,7 @@ class Sequencer(Module):
 
         # Let's figure out what the ALU should do and on what for each cycle.
         #
-        # The ALU controls are decoded from the *next* phase (the phase master, l_phase_next) during the second half of
-        # the previous phase, and held in latches that are open while clk is high, i.e. in the first half of the phase
-        # they are for. Their inputs come from latches that only change while clk_n is high (the phase master, l_inst,
-        # l_skip, ...), so the pair acts as a master-slave flop: the controls change once, at the start of the phase,
-        # instead of rippling through the phase decode and the select decoders after the phase changes.
-        next_phase_decoder = Board_OneHotDecode()
-        next_phase_decoder.input_port <<= l_phase_next.output_port
-        def early(sig):
-            l = HighLatch()
-            l.latch_port <<= self.clk
-            l.input_port <<= sig
-            return l.output_port
+        # The ALU controls are decoded early, from the phase master (see early() and the early decode note above).
 
         def alu_controls(phase0, phase1, phase2, phase3, phase4, phase5):
             # The instruction executes in phase 3 for memory destinations, in phase 4 otherwise. (SWAP passes l_bus_d
@@ -1088,28 +1087,28 @@ class Sequencer(Module):
         # is_branch only depends on the instruction and on exception, which changes in phases 0 and 2 (an access
         # violation) or in the second half of phase 5 (a write to the MMU control or interrupt enable): it is stable
         # from phase 4, when this latch's input settles, to the end of its open first half in phase 5.
-        self.l_pc_ld <<= early(or_gate(next_phase_decoder.decode(1), and_gate(next_phase_decoder.decode(5), is_branch)))
+        self.l_pc_ld <<= early(or_gate(next_phase_decoder.decode(1), and_gate(next_phase_decoder.decode(5), is_branch)), self.clk)
 
-        self.alu_cmd_nor <<= early(ctl['c_alu_cmd_nor'])
-        self.alu_cmd_nand <<= early(ctl['c_alu_cmd_nand'])
-        self.alu_cmd_xor <<= early(ctl['c_alu_cmd_xor'])
-        self.alu_cmd_ror <<= early(ctl['c_alu_cmd_ror'])
-        self.alu_cmd_rol <<= early(ctl['c_alu_cmd_rol'])
-        self.alu_cmd_add <<= early(ctl['c_alu_cmd_add'])
-        self.alu_inv_a <<= early(ctl['c_alu_inv_a'])
-        self.alu_inv_b <<= early(ctl['c_alu_inv_b'])
-        self.alu_c_in <<= early(ctl['c_alu_c_in'])
-        self.alu_a_select_pc <<= early(ctl['c_alu_a_select_pc'])
-        self.alu_a_select_sp <<= early(ctl['c_alu_a_select_sp'])
-        self.alu_a_select_r0 <<= early(ctl['c_alu_a_select_r0'])
-        self.alu_a_select_r1 <<= early(ctl['c_alu_a_select_r1'])
-        self.alu_a_select_zero <<= early(ctl['c_alu_a_select_zero'])
-        self.alu_a_select_int_stat <<= early(ctl['c_alu_a_select_int_stat'])
-        self.alu_a_select_l_bus_d <<= early(ctl['c_alu_a_select_l_bus_d'])
-        self.alu_b_select_immed <<= early(ctl['c_alu_b_select_immed'])
-        self.alu_b_select_one <<= early(ctl['c_alu_b_select_one'])
-        self.alu_b_select_l_bus_d <<= early(ctl['c_alu_b_select_l_bus_d'])
-        self.alu_b_select_l_bus_a <<= early(ctl['c_alu_b_select_l_bus_a'])
+        self.alu_cmd_nor <<= early(ctl['c_alu_cmd_nor'], self.clk)
+        self.alu_cmd_nand <<= early(ctl['c_alu_cmd_nand'], self.clk)
+        self.alu_cmd_xor <<= early(ctl['c_alu_cmd_xor'], self.clk)
+        self.alu_cmd_ror <<= early(ctl['c_alu_cmd_ror'], self.clk)
+        self.alu_cmd_rol <<= early(ctl['c_alu_cmd_rol'], self.clk)
+        self.alu_cmd_add <<= early(ctl['c_alu_cmd_add'], self.clk)
+        self.alu_inv_a <<= early(ctl['c_alu_inv_a'], self.clk)
+        self.alu_inv_b <<= early(ctl['c_alu_inv_b'], self.clk)
+        self.alu_c_in <<= early(ctl['c_alu_c_in'], self.clk)
+        self.alu_a_select_pc <<= early(ctl['c_alu_a_select_pc'], self.clk)
+        self.alu_a_select_sp <<= early(ctl['c_alu_a_select_sp'], self.clk)
+        self.alu_a_select_r0 <<= early(ctl['c_alu_a_select_r0'], self.clk)
+        self.alu_a_select_r1 <<= early(ctl['c_alu_a_select_r1'], self.clk)
+        self.alu_a_select_zero <<= early(ctl['c_alu_a_select_zero'], self.clk)
+        self.alu_a_select_int_stat <<= early(ctl['c_alu_a_select_int_stat'], self.clk)
+        self.alu_a_select_l_bus_d <<= early(ctl['c_alu_a_select_l_bus_d'], self.clk)
+        self.alu_b_select_immed <<= early(ctl['c_alu_b_select_immed'], self.clk)
+        self.alu_b_select_one <<= early(ctl['c_alu_b_select_one'], self.clk)
+        self.alu_b_select_l_bus_d <<= early(ctl['c_alu_b_select_l_bus_d'], self.clk)
+        self.alu_b_select_l_bus_a <<= early(ctl['c_alu_b_select_l_bus_a'], self.clk)
 
         raw_condition_match = SelectOne(
             inst_is_INST_EQ, (self.alu_z_out),
@@ -1137,7 +1136,7 @@ class Sequencer(Module):
         # Interrupts are disabled out of reset. Without its own reset value this latch only picked up l_intdis' 1 if its
         # enable happened to be open at the instant rst was released.
         l_intdis_prev.reset_value_port <<= 1
-        l_intdis_prev.latch_port <<= early(next_phase_decoder.decode(1))
+        l_intdis_prev.latch_port <<= early(next_phase_decoder.decode(1), self.clk)
         # The interrupt instruction is an SWAPI, but its INTDIS flip must be suppressed: INTDIS was set in phase 1, and
         # flipping it in phase 5 would start the handler with interrupts enabled (and in user mode).
         int_dis_next <<= (l_intdis_prev.output_port ^ inst_is_INST_SWAP & inst_field_d_n & ~self.user_mode & ~l_int_cycle.output_port) | self.rst
@@ -1160,6 +1159,14 @@ class ClkGate(Module):
 
     def body(self):
         self.y <<= and_gate(self.en, self.clk)
+
+def early(sig, clk):
+    """A latch open while clk is high, in the first half of the phase: it takes a signal that only changes in the
+    second half of the previous phase and changes once, at the start of the phase. See Sequencer's early decode."""
+    l = HighLatch()
+    l.latch_port <<= clk
+    l.input_port <<= sig
+    return l.output_port
 
 def clk_gate(en, clk):
     g = ClkGate()
@@ -1335,7 +1342,10 @@ class Mmu(Module):
         # This is also what cancels the rest of the faulting instruction (bus cycles, register and skip updates), for every
         # phase and every operand type. That matters for faulting instruction fetches, where the 'instruction' that
         # executes is whatever happened to be on the bus. It stays asserted until the handler is entered and disables interrupts.
-        self.av <<= and_gate(av_sticky_bit.q, mmu_active)
+        # A write to the MMU control register (in the second half of phase 5) changes mmu_user_mode while clk_n is high.
+        # av gates the bus write and the register write-backs of that same phase, so it takes the user-mode bit through a
+        # latch open in the first half of the phase (clk high): av only changes at the start of a phase.
+        self.av <<= and_gate(av_sticky_bit.q, early(mmu_user_mode, self.clk), self.int_en)
         self.user_mode <<= mmu_active
 
 
