@@ -28,7 +28,7 @@ def decode_codes(body, names):
         codes[n] = code
     return codes
 
-for m in re.finditer(r"module (OneHotDecode\w*) \((.*?)\);(.*?)endmodule", src, re.S):
+for m in re.finditer(r"module (Board_OneHotDecode\w*) \((.*?)\);(.*?)endmodule", src, re.S):
     name, ports, body = m.group(1), m.group(2), m.group(3)
     width = int(re.search(r"input logic \[(\d+):0\] input_port", ports).group(1)) + 1
     onames = re.findall(r"output logic (output_for_\w+)", ports)
@@ -49,26 +49,26 @@ for m in re.finditer(r"module (OneHotDecode\w*) \((.*?)\);(.*?)endmodule", src, 
     else:
         raise SystemExit(f"{name}: {width}-bit decoder not handled")
     w += ["endmodule", ""]
-m = re.search(r"module AluBitSlice \((.*?)\);", src, re.S)
+m = re.search(r"module Board_AluBitSlice \((.*?)\);", src, re.S)
 ports = re.findall(r"(input|output) logic (\w+)", m.group(1))
-w.append("module AluBitSlice (" + ", ".join(f"{d} {n}" for d, n in ports) + ");")
+w.append("module Board_AluBitSlice (" + ", ".join(f"{d} {n}" for d, n in ports) + ");")
 w.append("  ALU_SLICE_E u0 (" + ", ".join(f".{n}({n})" for d, n in ports) + ");   // odd bits become ALU_SLICE_O in post.py")
 w += ["endmodule", "", "module RSFlop (input r, input s, output q);", "  RSL u0 (.S(s), .R(r), .Q(q));", "endmodule", ""]
 # MMU offset adder (4 bits per board) and limit compare: complements become inverters, which post.py folds into the
 # drivers' other outputs (the ALU slices' o_out_n, the MMU control latch's QN, the lower adder's co_n)
-if "module MmuAdd4" in src:
+if "module Board_MmuAdd4" in src:
     c = [f".a{i}(a_in[{i}]), .an{i}(~a_in[{i}]), .b{i}(b_in[{i}]), .s{i}(s_out[{i}])" for i in range(4)]
-    w += ["module MmuAdd4 (input [3:0] a_in, input [3:0] b_in, input en, input c_in, output [3:0] s_out, output c_out);",
+    w += ["module Board_MmuAdd4 (input [3:0] a_in, input [3:0] b_in, input en, input c_in, output [3:0] s_out, output c_out);",
           "  ADD4 u0 (" + ", ".join(c) + ", .en(en), .ci(c_in), .ci_n(~c_in), .co(c_out));", "endmodule", ""]
-if "module MmuCmp7" in src:
+if "module Board_MmuCmp7" in src:
     c = [(f".a{i}(a_in[{i}]), .ln{i}(~l_in[{i}])" if i % 2 == 0 else f".an{i}(~a_in[{i}]), .l{i}(l_in[{i}])") for i in range(7)]
-    w += ["module MmuCmp7 (input [6:0] a_in, input [6:0] l_in, output over);",
+    w += ["module Board_MmuCmp7 (input [6:0] a_in, input [6:0] l_in, output over);",
           "  CMP7 u0 (" + ", ".join(c) + ", .over(over));", "endmodule", ""]
 # one-hot 5-way mux, 4 bits per board
-if "module Mux5x4" in src:
+if "module Board_Mux5x4" in src:
     c = [f".s{k}(s{k})" for k in range(5)] + [f".d{k}_{b}(d{k}[{b}])" for b in range(4) for k in range(5)] + \
         [f".y{b}(y[{b}])" for b in range(4)]
-    w += ["module Mux5x4 (" + ", ".join(f"input [3:0] d{k}" for k in range(5)) + ", "
+    w += ["module Board_Mux5x4 (" + ", ".join(f"input [3:0] d{k}" for k in range(5)) + ", "
           + ", ".join(f"input s{k}" for k in range(5)) + ", output [3:0] y);",
           "  MUX5X4 u0 (" + ", ".join(c) + ");", "endmodule", ""]
 # clock-gated latch enable: one AND2 with the clock on its last level, so ABC can't push the clock deeper into the

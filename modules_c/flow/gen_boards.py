@@ -325,7 +325,7 @@ SLICE_PINS = {
 }
 
 def alu_slice(outdir, variant):
-    """The RTL AluBitSlice, one gate per term (see synth/build/Cpu.sv), in two carry polarities.
+    """The RTL Board_AluBitSlice, one gate per term (see synth/build/Cpu.sv), in two carry polarities.
 
     The carry ripples through the fast first stage of each slice's carry gate, so its polarity alternates:
       e (even bits): carry in true (c_in); fast carry out inverted (c_out_n), slow true copy (c_out).
@@ -360,7 +360,7 @@ def alu_slice(outdir, variant):
         s.gate(x, y, prods, yo, yno, title=ttl)
     ins, outs = SLICE_PINS[variant]
     pins = s.connector(25, 260, ins + outs)
-    s.text("Built from the RTL module AluBitSlice (synth/build/Cpu.sv), one gate per term.\n"
+    s.text("Built from the RTL module Board_AluBitSlice (synth/build/Cpu.sv), one gate per term.\n"
            "Even and odd bits alternate so the carry always leaves through the fast (first-stage) output of the carry gate.\n"
            + ("Odd variant: c_in_n = fast inverted carry from the even bit below, c_in = its slow true carry (sum logic only).\n"
               if variant == "o" else "Even variant: c_in = fast true carry from the odd bit below (or the ALU carry in).\n")

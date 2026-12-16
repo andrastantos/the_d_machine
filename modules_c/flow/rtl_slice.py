@@ -1,4 +1,4 @@
-"""Reference model of the RTL AluBitSlice (synth/build/Cpu.sv) and of the two board variants."""
+"""Reference model of the RTL Board_AluBitSlice (synth/build/Cpu.sv) and of the two board variants."""
 
 def rtl_slice(v, c_carry=None):
     """v: pin values of the RTL slice. c_carry: carry in seen by the carry logic, if different from c_in."""

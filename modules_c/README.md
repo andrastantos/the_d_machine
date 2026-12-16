@@ -22,7 +22,7 @@ The boards plug into the same PCIe x4 edge as the existing modules:
 | `nand2/` | 10 × AND2: `Y = AB`, `YN = ~Y` | 60 | 20 | 70 |
 | `latch8/` | 8 latch bits, common EN and S: `Q = D·EN + Q·~EN + D·Q + S`, plus `QN` | 117 | 18 | 87 |
 | `demux_8/` | 3→8 decoder (copy of `modules/demux_8`): `O[7−k]` is selected by address `k`; enables EN2, EN3, ~EN0, ~EN1 | 60 | 15 | 56 |
-| `alu_slice_e/` | the RTL `AluBitSlice`, one gate per term; even bits: carry in true, fast carry out inverted (`c_out_n`) | 88 | 16 | 69 |
+| `alu_slice_e/` | the RTL `Board_AluBitSlice`, one gate per term; even bits: carry in true, fast carry out inverted (`c_out_n`) | 88 | 16 | 69 |
 | `alu_slice_o/` | the same for odd bits: fast carry in inverted (`c_in_n`), complemented carry controls (`cout_0`, `cout_1_n`), fast carry out true | 89 | 16 | 69 |
 | `add4/` | MMU offset adder, 4 bits: `s = a + (b·en) + ci`, plus `sn = ~s`, `co`, `co_n`; `an = ~a` and `ci_n = ~ci` as inputs; alternating carry polarity | 132 | 32 | 124 |
 | `cmp7/` | MMU limit compare, 7 bits: `over = a > l`; inputs alternate polarity with the carry (`a0 ln0, an1 l1, …`) | 66 | 8 | 43 |
@@ -39,7 +39,7 @@ How each board was checked:
 
 Notes on the boards:
 
-- `modules/alu/bit_logic` is not used. It implements a different function from the RTL `AluBitSlice`: no pin assignment makes the two agree. The slice boards are built from the RTL instead.
+- `modules/alu/bit_logic` is not used. It implements a different function from the RTL `Board_AluBitSlice`: no pin assignment makes the two agree. The slice boards are built from the RTL instead.
 - The carry alternates polarity from bit to bit, so it always leaves through the fast first stage of the carry gate:
   - even bit: carry in true, `c_out_n` (fast) to the next bit;
   - odd bit: that inverted carry on its carry gate (`c_in_n`), and the even bit's slow true `c_out` on its sum logic (`c_in`);
@@ -49,7 +49,7 @@ Notes on the boards:
 - `alu_slice/` is the first, single-variant slice and is superseded by `alu_slice_e/`. I left it in place because it was open in KiCad.
 - The latch bit's `D·Q` term keeps the stored value while `EN` falls. Without it, `Q` can glitch, because `~EN` is one gate delay late.
 - A register bit that must reset to 0 stores the complement: drive D with `~D`, use `QN` as the output, and let S clear it. The synthesis flow does this automatically.
-- `mux5x4` is the ALU's A input mux, 4 boards for 16 bits (`Mux5x4` in `rtl/cpu.py`). It does in one gate level what took three gates on the AOI 3×2 board, whose largest gate has three products. A select pin drives one input on each of the four bits, 48 pF per board.
+- `mux5x4` is the ALU's A input mux, 4 boards for 16 bits (`Board_Mux5x4` in `rtl/cpu.py`). It does in one gate level what took three gates on the AOI 3×2 board, whose largest gate has three products. A select pin drives one input on each of the four bits, 48 pF per board.
 - `add4` and `cmp7` are the MMU: two `add4` boards add the page offset to address bits 15..9, one `cmp7` compares the logical page with the limit.
 - `latch8` (117 transistors), the slice boards (88/89), `add4` (132), `cmp7` (66) and `mux5x4` (72) are over the ~60-transistor budget of the other boards.
 
@@ -91,7 +91,7 @@ Latch setup is 13 ns for a rising D and 8 ns for a falling D; hold is negative (
 2. **`sch2net.py`** extracts the netlists.
 3. **`charlib.py`** runs the ngspice characterization and writes `lib/char.json`.
 4. **`libgen.py`** writes `lib/tdm_c.lib`.
-5. **`synth_c.py`** maps the CPU with Yosys and ABC. It replaces the RTL decoders, `AluBitSlice`, `RSFlop` and `Mux5x4` with `DEC38`, `ALU_SLICE_E`, `RSL` and `MUX5X4`, and maps the latches onto `LATCH`.
+5. **`synth_c.py`** maps the CPU with Yosys and ABC. It replaces the RTL decoders, `Board_AluBitSlice`, `RSFlop` and `Board_Mux5x4` with `DEC38`, `ALU_SLICE_E`, `RSL` and `MUX5X4`, and maps the latches onto `LATCH`.
 6. **`post.py`** cleans up the mapping:
    - removes ABC's pass-through buffers;
    - turns every second slice along the carry chain into `ALU_SLICE_O` and wires the fast carry between slices;

@@ -242,7 +242,12 @@ DataType = Unsigned(DataWidth)
 def repeat(signal, count):
     return concat(*([signal]*count))
 
-class AluBitSlice(Module):
+class Board_OneHotDecode(OneHotDecode):
+    """Silicon's one-hot decoder; synthesis maps each one onto one or two 3-to-8 decoder boards (DEC38). Modules named
+    Board_* become dedicated boards in modules_c (see synth_c.py)."""
+    pass
+
+class Board_AluBitSlice(Module):
     a_prev_n = Input(logic)
     a_next_n = Input(logic)
     a_in = Input(logic)
@@ -311,7 +316,7 @@ class Alu(Module):
     v_out = Output(logic)
 
     def body(self):
-        alu_array: Sequence[AluBitSlice] = []
+        alu_array: Sequence[Board_AluBitSlice] = []
         carry_chain = Wire(DataType)
         data_size = self.a_in.get_num_bits()
         c_chain = self.c_in
@@ -327,7 +332,7 @@ class Alu(Module):
         bitslice_cout_1 = self.cmd_nor
 
         for i in range(data_size):
-            bitslice = AluBitSlice()
+            bitslice = Board_AluBitSlice()
             # register a name for this slice by adding it as an attribute
             #setattr(self, f"bitslice_{i}", bitslice)
             scope_table = self._impl.netlist.symbol_table[self._impl._true_module]
@@ -571,7 +576,7 @@ class DataPath(Module):
         #    default_port = self.bus_d_in
         #)
 
-        # The A input mux: four 4-bit 5-way mux boards (Mux5x4), one gate level from the select latches to the ALU.
+        # The A input mux: four 4-bit 5-way mux boards (Board_Mux5x4), one gate level from the select latches to the ALU.
         # The select for zero has no data. INT_STAT (bits 1:0) is a sixth source: on the low board it shares the
         # l_bus_d leg, selected by a gate in front of the mux (both are stable long before they're selected), and
         # that leg's select is tied high.
@@ -582,7 +587,7 @@ class DataPath(Module):
         )
         a_mux_out = []
         for b in range(DataWidth // 4):
-            m = Mux5x4()
+            m = Board_Mux5x4()
             bits = slice(b * 4 + 3, b * 4)
             m.d0 <<= l_pc.output_port[bits]
             m.d1 <<= l_sp.output_port[bits]
@@ -718,14 +723,14 @@ class Sequencer(Module):
         l_was_branch = HighLatch()
         l_int_cycle = HighLatch()
 
-        inst_group_decoder = OneHotDecode()
+        inst_group_decoder = Board_OneHotDecode()
         inst_group_decoder.input_port <<= self.inst_field_opcode[3:2]
         inst_is_predicate = inst_group_decoder.decode(INST_GROUP_PREDICATE)
         inst_is_not_predicate = not_gate(inst_is_predicate)
         inst_is_unary = inst_group_decoder.decode(INST_GROUP_UNARY)
         inst_is_not_unary = not_gate(inst_is_unary)
 
-        opcode_decoder = OneHotDecode()
+        opcode_decoder = Board_OneHotDecode()
         opcode_decoder.input_port <<= self.inst_field_opcode
 
         inst_is_INST_SWAP  = opcode_decoder.decode(INST_SWAP)
@@ -760,7 +765,7 @@ class Sequencer(Module):
         l_phase.reset_value_port <<= 1
         l_phase_next.reset_value_port <<= 2
         phase <<= l_phase.output_port
-        phase_decoder = OneHotDecode()
+        phase_decoder = Board_OneHotDecode()
         phase_decoder.input_port <<= phase
         phase0 = phase_decoder.decode(0)    # Instruction fetch
         phase1 = phase_decoder.decode(1)    # Doesn't matter, latch is disabled
@@ -908,7 +913,7 @@ class Sequencer(Module):
         self.operand_precheck <<= gated(phase1)
         self.l_interrupt_ld <<= gated(phase5)
 
-        opa_decoder = OneHotDecode()
+        opa_decoder = Board_OneHotDecode()
         opa_decoder.input_port <<= self.inst_field_opa
         opa_is_pc = opa_decoder.decode(OPA_PC)
         opa_is_sp = opa_decoder.decode(OPA_SP)
@@ -924,7 +929,7 @@ class Sequencer(Module):
         self.l_r0_ld <<= gated(ld_target & opa_is_r0)
         self.l_r1_ld <<= gated(ld_target & opa_is_r1)
 
-        opb_base_decode = OneHotDecode()
+        opb_base_decode = Board_OneHotDecode()
         inst_field_opb_base = self.inst_field_opb[OPB_BASE_SIZE+OPB_BASE_OFS-1:OPB_BASE_OFS]
         opb_base_decode.input_port <<= inst_field_opb_base
         opb_base = SelectOne(
@@ -995,7 +1000,7 @@ class Sequencer(Module):
         # they are for. Their inputs come from latches that only change while clk_n is high (the phase master, l_inst,
         # l_skip, ...), so the pair acts as a master-slave flop: the controls change once, at the start of the phase,
         # instead of rippling through the phase decode and the select decoders after the phase changes.
-        next_phase_decoder = OneHotDecode()
+        next_phase_decoder = Board_OneHotDecode()
         next_phase_decoder.input_port <<= l_phase_next.output_port
         def early(sig):
             l = HighLatch()
@@ -1052,7 +1057,7 @@ class Sequencer(Module):
                 phase5, AluASelect.pc,   # increment PC or do nothing (i.e. adding 0)
             )
 
-            alu_a_decode = OneHotDecode()
+            alu_a_decode = Board_OneHotDecode()
             alu_a_decode.input_port <<= alu_a_select
             c_alu_a_select_pc       = alu_a_decode.decode(AluASelect.pc)
             c_alu_a_select_sp       = alu_a_decode.decode(AluASelect.sp)
@@ -1162,7 +1167,7 @@ def clk_gate(en, clk):
     g.clk <<= clk
     return g.y
 
-class Mux5x4(Module):
+class Board_Mux5x4(Module):
     """4 bits of a one-hot 5-way mux: y = d0 s0 | d1 s1 | d2 s2 | d3 s3 | d4 s4. One board (modules_c mux5x4): one
     5-product gate per bit, the selects shared by the four bits."""
     d0 = Input(Unsigned(4))
@@ -1186,7 +1191,7 @@ class Mux5x4(Module):
             and_gate(repeat(self.s4, 4), self.d4),
         )
 
-class MmuAdd4(Module):
+class Board_MmuAdd4(Module):
     """4 bits of the MMU offset adder: s_out = a_in + (b_in AND en) + c_in. One board (modules_c add4): a ripple
     carry, so each bit follows its ALU result bit with one carry stage instead of waiting for all of them."""
     a_in = Input(Unsigned(4))
@@ -1207,7 +1212,7 @@ class MmuAdd4(Module):
         self.s_out <<= concat(s[3], s[2], s[1], s[0])
         self.c_out <<= c
 
-class MmuCmp7(Module):
+class Board_MmuCmp7(Module):
     """The MMU limit compare: over = carry out of a_in + NOT l_in, i.e. a_in > l_in. One board (modules_c cmp7):
     a ripple of majority gates alongside the ALU's carry chain."""
     a_in = Input(Unsigned(7))
@@ -1281,19 +1286,19 @@ class Mmu(Module):
 
         self.physical_addr[8:0] <<= self.logical_addr[8:0]
         # physical page = logical page + offset (when the MMU is enabled): two 4-bit adder boards, the top bit unused
-        add_lo = MmuAdd4()
+        add_lo = Board_MmuAdd4()
         add_lo.a_in <<= self.logical_addr[12:9]
         add_lo.b_in <<= mmu_offset[3:0]
         add_lo.en <<= mmu_en
         add_lo.c_in <<= 0
-        add_hi = MmuAdd4()
+        add_hi = Board_MmuAdd4()
         add_hi.a_in <<= concat(0, self.logical_addr[15:13])
         add_hi.b_in <<= concat(0, mmu_offset[6:4])
         add_hi.en <<= mmu_en
         add_hi.c_in <<= add_lo.c_out
         self.physical_addr[15:9] <<= concat(add_hi.s_out[2:0], add_lo.s_out)
         # Carry out of page + ~limit (no carry in, so the limit is inclusive): set if the logical page is above the limit
-        limit_cmp = MmuCmp7()
+        limit_cmp = Board_MmuCmp7()
         limit_cmp.a_in <<= self.logical_addr[15:9]
         limit_cmp.l_in <<= mmu_limit
         page_over_limit = limit_cmp.over
@@ -1419,7 +1424,7 @@ class Cpu(Module):
         mmu.clk_n <<= self.clk_n
         int_ctrl.clk_n <<= self.clk_n
 
-        io_decoder = OneHotDecode()
+        io_decoder = Board_OneHotDecode()
         io_decoder.input_port <<= data_path.bus_a[2:0]
         addr_top = Wire(Unsigned(13))
         addr_top <<= data_path.bus_a[15:3]

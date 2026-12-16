@@ -182,7 +182,7 @@ class Lib:
              f" | (rol_en & a_prev_n) | (ror_en & a_next_n))")
         c = f"({a} & {b} & {c0n}) | ({a} & {cc} & {c0n}) | ({b} & {cc} & {c0n}) | {c1}"
         funcs = {"o_out": o, "o_out_n": f"!({o})", "c_out": c, "c_out_n": f"!({c})", "a_n_out": "!a_in"}
-        s = [f"  /* ALU bit-slice board {board} (RTL AluBitSlice; carry polarity alternates, see gen_boards.py). */",
+        s = [f"  /* ALU bit-slice board {board} (RTL Board_AluBitSlice; carry polarity alternates, see gen_boards.py). */",
              f"  cell ({cell}) {{", "    area : 1;"]
         for p, cp in caps.items(): s += self.pin_in(p, cp)
         for o_, f in funcs.items():
