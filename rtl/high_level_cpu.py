@@ -4,6 +4,15 @@ from silicon import *
 from silicon.memory import SimpleDualPortMemory
 from constants import *
 
+# The ALU B operand select as an enum. The gate-level CPU (cpu.py) decodes it into one-hot selects instead, so
+# constants.py no longer has it; this readable model keeps the encoded form.
+class AluBSelect(Enum):
+    immed = 0
+    zero = 1
+    l_bus_d = 2
+    l_bus_a = 3
+    one = 4
+
 """
 This is a simulation model of the transistorized computer.
 
