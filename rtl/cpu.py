@@ -571,15 +571,35 @@ class DataPath(Module):
         #    default_port = self.bus_d_in
         #)
 
-        alu_a_in <<= or_gate(
-            and_gate(repeat(self.alu_a_select_pc, DataWidth), l_pc.output_port),
-            and_gate(repeat(self.alu_a_select_sp, DataWidth), l_sp.output_port),
-            and_gate(repeat(self.alu_a_select_r0, DataWidth), l_r0.output_port),
-            and_gate(repeat(self.alu_a_select_r1, DataWidth), l_r1.output_port),
-            and_gate(repeat(self.alu_a_select_zero, DataWidth), 0),
-            and_gate(repeat(self.alu_a_select_int_stat, DataWidth), concat(self.intdis, self.interrupt)),
-            and_gate(repeat(self.alu_a_select_l_bus_d, DataWidth), l_bus_d.output_port),
+        # The A input mux: four 4-bit 5-way mux boards (Mux5x4), one gate level from the select latches to the ALU.
+        # The select for zero has no data. INT_STAT (bits 1:0) is a sixth source: on the low board it shares the
+        # l_bus_d leg, selected by a gate in front of the mux (both are stable long before they're selected), and
+        # that leg's select is tied high.
+        int_stat = concat(self.intdis, self.interrupt)
+        low_leg = or_gate(
+            and_gate(repeat(self.alu_a_select_l_bus_d, 4), l_bus_d.output_port[3:0]),
+            and_gate(repeat(self.alu_a_select_int_stat, 4), concat(0, 0, int_stat)),
         )
+        a_mux_out = []
+        for b in range(DataWidth // 4):
+            m = Mux5x4()
+            bits = slice(b * 4 + 3, b * 4)
+            m.d0 <<= l_pc.output_port[bits]
+            m.d1 <<= l_sp.output_port[bits]
+            m.d2 <<= l_r0.output_port[bits]
+            m.d3 <<= l_r1.output_port[bits]
+            m.s0 <<= self.alu_a_select_pc
+            m.s1 <<= self.alu_a_select_sp
+            m.s2 <<= self.alu_a_select_r0
+            m.s3 <<= self.alu_a_select_r1
+            if b == 0:
+                m.d4 <<= low_leg
+                m.s4 <<= 1
+            else:
+                m.d4 <<= l_bus_d.output_port[bits]
+                m.s4 <<= self.alu_a_select_l_bus_d
+            a_mux_out.append(m.y)
+        alu_a_in <<= concat(*reversed(a_mux_out))
         alu_b_in <<= or_gate(
             and_gate(repeat(self.alu_b_select_immed, DataWidth), immed),
             and_gate(repeat(self.alu_b_select_one, DataWidth), 1),
@@ -1118,6 +1138,30 @@ class Sequencer(Module):
         # l_intdis only loads the interrupt instruction's INTDIS in phase 5: until then, l_int_cycle says it
         self.fetch_intdis <<= or_gate(l_intdis.output_port, l_int_cycle.output_port)
 
+
+class Mux5x4(Module):
+    """4 bits of a one-hot 5-way mux: y = d0 s0 | d1 s1 | d2 s2 | d3 s3 | d4 s4. One board (modules_c mux5x4): one
+    5-product gate per bit, the selects shared by the four bits."""
+    d0 = Input(Unsigned(4))
+    d1 = Input(Unsigned(4))
+    d2 = Input(Unsigned(4))
+    d3 = Input(Unsigned(4))
+    d4 = Input(Unsigned(4))
+    s0 = Input(logic)
+    s1 = Input(logic)
+    s2 = Input(logic)
+    s3 = Input(logic)
+    s4 = Input(logic)
+    y = Output(Unsigned(4))
+
+    def body(self):
+        self.y <<= or_gate(
+            and_gate(repeat(self.s0, 4), self.d0),
+            and_gate(repeat(self.s1, 4), self.d1),
+            and_gate(repeat(self.s2, 4), self.d2),
+            and_gate(repeat(self.s3, 4), self.d3),
+            and_gate(repeat(self.s4, 4), self.d4),
+        )
 
 class MmuAdd4(Module):
     """4 bits of the MMU offset adder: s_out = a_in + (b_in AND en) + c_in. One board (modules_c add4): a ripple
