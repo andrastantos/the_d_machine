@@ -58,3 +58,15 @@ def cmp7(v):
 
 SLICE_MODEL.update({"add4": add4, "cmp7": cmp7})
 SLICE_PAIRS.update({"add4": [(f"a{i}", f"an{i}") for i in range(4)] + [("ci", "ci_n")], "cmp7": []})
+
+# ---- mux board (gen_boards.py mux5x4) ----
+def mux5x4(v):
+    r = {}
+    for b in range(4):
+        y = 0
+        for k in range(5): y |= v[f"d{k}_{b}"] & v[f"s{k}"]
+        r[f"y{b}"], r[f"yn{b}"] = y, 1 - y
+    return r
+
+SLICE_MODEL["mux5x4"] = mux5x4
+SLICE_PAIRS["mux5x4"] = []

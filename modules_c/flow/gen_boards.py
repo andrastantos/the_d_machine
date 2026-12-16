@@ -5,7 +5,7 @@ PNP emitter-follower AND inputs (520 ohm), NPN emitter-follower OR (220/220 divi
 inverter with a 100 ohm pull-up (~OUT), NPN follower + second clamped inverter (OUT).
 
 usage: gen_boards.py OUTDIR
-writes OUTDIR/<board>/<board>.kicad_sch (+ .kicad_pro, lib tables) for aoi32, nand2, latch8, alu_slice, add4, cmp7,
+writes OUTDIR/<board>/<board>.kicad_sch (+ .kicad_pro, lib tables) for aoi32, nand2, latch8, alu_slice, add4, cmp7, mux5x4,
 and OUTDIR/<board>/<board>.ports.json (signal names and edge-connector pins) for characterization.
 Symbols and instance templates are taken from modules/aoi_4x4. Every run makes new UUIDs.
 """
@@ -448,9 +448,29 @@ def cmp7(outdir):
     json.dump({"pins": pins, "inputs": ins, "outputs": outs}, open(os.path.join(d, f"{name}.ports.json"), "w"), indent=1)
 
 
+MUX5X4_PINS = ([f"s{k}" for k in range(5)] + [f"d{k}_{b}" for b in range(4) for k in range(5)],
+               [f"y{b}" for b in range(4)] + [f"yn{b}" for b in range(4)])
+
+def mux5x4(outdir):
+    """4 bits of a one-hot 5-way mux: y_b = d0_b s0 + d1_b s1 + d2_b s2 + d3_b s3 + d4_b s4, yn_b = NOT y_b.
+    One 5x2 gate per bit (18 transistors); the five selects are shared by the four bits."""
+    name = "mux5x4"; d = os.path.join(outdir, name); project_files(d, name)
+    s = Sheet(name, "Mux board: four one-hot 5-way muxes with shared selects, both output polarities", paper="A1")
+    pos = [(80 + 150 * c, 20 + 190 * r) for r in range(2) for c in range(2)]
+    for b, (x, y) in enumerate(pos):
+        ins = [[f"d{k}_{b}", f"s{k}"] for k in range(5)]
+        s.gate(x, y, ins, f"y{b}", f"yn{b}", title=f"Bit {b}:  y{b} = d0_{b}*s0 + d1_{b}*s1 + d2_{b}*s2 + d3_{b}*s3 + d4_{b}*s4")
+    ins, outs = MUX5X4_PINS
+    pins = s.connector(30, 150, ins + outs)
+    s.text("One-hot mux: at most one select high; with none high, y = 0. A select drives one input of each of the\n"
+           "four bits. Edge connector: GND on A10/A11, VCC on B10/B11, signals from B12 upward, then A12 upward.", 380, 400)
+    s.write(os.path.join(d, f"{name}.kicad_sch"))
+    json.dump({"pins": pins, "inputs": ins, "outputs": outs}, open(os.path.join(d, f"{name}.ports.json"), "w"), indent=1)
+
+
 BOARDS = {"aoi32": aoi32, "nand2": nand2, "latch8": latch8,
           "alu_slice_e": lambda o: alu_slice(o, "e"), "alu_slice_o": lambda o: alu_slice(o, "o"),
-          "add4": add4, "cmp7": cmp7}
+          "add4": add4, "cmp7": cmp7, "mux5x4": mux5x4}
 
 if __name__ == "__main__":
     out = sys.argv[1]

@@ -3,7 +3,7 @@
 Map Cpu.sv onto the option-C board cells with Yosys + ABC.
 
 usage: synth_c.py Cpu.sv tdm_c.lib OUTDIR
-  OUTDIR/wrappers.v   decoder / ALU slice / RS flop / MMU adder replacements (DEC38, ALU_SLICE, RSL, ADD4, CMP7)
+  OUTDIR/wrappers.v   decoder / ALU slice / RS flop / MMU adder / mux replacements (DEC38, ALU_SLICE, RSL, ADD4, CMP7, MUX5X4)
   OUTDIR/latch_map.v  techmap of Yosys latches onto LATCH
   OUTDIR/synth.ys     the script; OUTDIR/mapped.json the result; OUTDIR/yosys.log
 """
@@ -63,6 +63,13 @@ if "module MmuCmp7" in src:
     c = [(f".a{i}(a_in[{i}]), .ln{i}(~l_in[{i}])" if i % 2 == 0 else f".an{i}(~a_in[{i}]), .l{i}(l_in[{i}])") for i in range(7)]
     w += ["module MmuCmp7 (input [6:0] a_in, input [6:0] l_in, output over);",
           "  CMP7 u0 (" + ", ".join(c) + ", .over(over));", "endmodule", ""]
+# one-hot 5-way mux, 4 bits per board
+if "module Mux5x4" in src:
+    c = [f".s{k}(s{k})" for k in range(5)] + [f".d{k}_{b}(d{k}[{b}])" for b in range(4) for k in range(5)] + \
+        [f".y{b}(y[{b}])" for b in range(4)]
+    w += ["module Mux5x4 (" + ", ".join(f"input [3:0] d{k}" for k in range(5)) + ", "
+          + ", ".join(f"input s{k}" for k in range(5)) + ", output [3:0] y);",
+          "  MUX5X4 u0 (" + ", ".join(c) + ");", "endmodule", ""]
 open(os.path.join(out, "wrappers.v"), "w").write("\n".join(w))
 
 open(os.path.join(out, "latch_map.v"), "w").write("""// Yosys latch primitives -> LATCH (one bit of the 8-bit latch board)

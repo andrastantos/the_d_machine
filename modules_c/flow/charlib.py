@@ -5,7 +5,7 @@ input pin capacitances, latch setup/hold. Writes <outdir>/char.json.
 
 usage: charlib.py BOARDDIR [only-board ...]      (CHAR_TEMP=C sets the temperature, default 25)
   BOARDDIR/<board>/<board>.net.txt (sch2net.py) and .ports.json for aoi32, nand2, latch8, alu_slice, dec38,
-  add4, cmp7.
+  add4, cmp7, mux5x4.
   Pin capacitances: "caps" is the charge a full 0 <-> VCC input swing draws (what loads a driver),
   "caps_ss" the small-signal value at 1 MHz (much larger on a conducting PNP; not used).
 """
@@ -138,6 +138,22 @@ def char_gate(bdir, board, ins_static, drive, y, yn, inputs):
     ayn = table_arc(body, static, drive, yn, [y], name=board)
     caps = {p: input_cap(body, {**static, drive: 0}, p, name=board + "_cap") for p in inputs}
     return {"Y": ay, "YN": ayn, "caps": caps}
+
+def char_mux(bdir):
+    """Mux board (mux5x4): bit 0's arcs from a data input and from a select, to both outputs; the other bits and
+    legs are the same gate. Pin capacitances: large-signal, a select loading one input of each of the four bits."""
+    body = spice_body(os.path.join(bdir, "mux5x4", "mux5x4.net.txt"))
+    ports = json.load(open(os.path.join(bdir, "mux5x4", "mux5x4.ports.json")))
+    zero = {n: 0 for n in ports["inputs"]}
+    arcs = {}
+    for pin, st in (("d0_0", {"s0": 1}), ("s0", {"d0_0": 1})):
+        static = {**zero, **st}; static.pop(pin)
+        for out, other in (("y0", "yn0"), ("yn0", "y0")):
+            print(f"mux5x4: {pin} -> {out}", flush=True)
+            arcs[f"{pin}>{out}"] = table_arc(body, static, pin, out, [other], name="mux")
+    caps = {"d": max(input_cap_ls(body, {**zero, "s0": v}, "d0_0") for v in (0, 1)),
+            "s": max(input_cap_ls(body, {**zero, **{f"d0_{b}": v for b in range(4)}}, "s0") for v in (0, 1))}
+    return {"arcs": arcs, "caps": caps}
 
 def char_dec(bdir):
     body = spice_body(os.path.join(bdir, "dec38", "dec38.net.txt"))
@@ -327,6 +343,7 @@ if __name__ == "__main__":
         "alu_slice_o": lambda: char_slice(bdir, "alu_slice_o"),
         "add4": lambda: char_slice(bdir, "add4"),
         "cmp7": lambda: char_slice(bdir, "cmp7"),
+        "mux5x4": lambda: char_mux(bdir),
     }
     for k, f in jobs.items():
         if only and k not in only: continue

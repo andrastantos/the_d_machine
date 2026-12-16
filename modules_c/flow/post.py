@@ -28,7 +28,8 @@ NAND_BOARD = {"AND2", "NAND2", "BUF", "INV"}
 DUAL = {"LATCH": {"Q": "QN", "QN": "Q"},
         "ALU_SLICE_E": {"o_out": "o_out_n", "o_out_n": "o_out", "c_out": "c_out_n", "c_out_n": "c_out"},
         "ALU_SLICE_O": {"o_out": "o_out_n", "o_out_n": "o_out", "c_out": "c_out_n", "c_out_n": "c_out"},
-        "ADD4": {"co": "co_n", "co_n": "co", **{f"{x}{i}": f"{y}{i}" for i in range(4) for x, y in (("s", "sn"), ("sn", "s"))}}, "CMP7": {"over": "over_n", "over_n": "over"}}
+        "ADD4": {"co": "co_n", "co_n": "co", **{f"{x}{i}": f"{y}{i}" for i in range(4) for x, y in (("s", "sn"), ("sn", "s"))}}, "CMP7": {"over": "over_n", "over_n": "over"},
+        "MUX5X4": {f"{x}{b}": f"{y}{b}" for b in range(4) for x, y in (("y", "yn"), ("yn", "y"))}}
 SLICE_OUT = ["a_n_out", "o_out", "o_out_n", "c_out", "c_out_n"]
 
 def outpins(c):
@@ -118,6 +119,39 @@ def main(fn, out):
         if g is None:
             gid[0] += 1; g = gid[0]
         for n in names: group[n] = g
+    # ---------------- mux selects from QN ----------------
+    # A latch's QN (first stage) is much faster than its Q under load (falling edge ~16 vs ~63 ns at 200 pF), and a
+    # mux board's select loads 48 pF per board. So every MUX5X4 select driven by a latch is taken from QN: a latch that
+    # drives one from Q and has no set term stores the complement instead (an inverter on D, folded below into its
+    # driver's other output, and Q and QN swapped). With a set term (reset to 1) that would change the reset value,
+    # so it is only reported.
+    drv = drivers()
+    sel_bits = {c["connections"][f"s{k}"][0] for c in cells.values() if c["type"] == "MUX5X4" for k in range(5)}
+    for b in sorted(x for x in sel_bits if isinstance(x, int)):
+        if b not in drv: continue
+        n, pin = drv[b]
+        if cells[n]["type"] == "INV":                 # folded below into the latch's other output
+            x = cells[n]["connections"]["A"][0]
+            if x not in drv: continue
+            n, pin = drv[x]
+            pin = {"Q": "QN", "QN": "Q"}.get(pin, pin)
+        c = cells[n]
+        if c["type"] != "LATCH": continue
+        if pin == "QN":
+            stats["mux selects already from a latch's QN"] += 1; continue
+        if c["connections"]["S"][0] not in ("0", 0):
+            stats["mux selects from a latch's Q with a set term (left on Q)"] += 1
+            print(f"note: mux select {bitnames.get(b, b)} comes from Q of {n}, which has a set term")
+            continue
+        nd = newbit()
+        cells[f"{n}_d_inv"] = {"type": "INV", "port_directions": {"A": "input", "Y": "output"},
+                               "connections": {"A": [c["connections"]["D"][0]], "Y": [nd]}}
+        c["connections"]["D"] = [nd]
+        q, qn = c["connections"].get("Q"), c["connections"].get("QN")
+        c["connections"]["QN"] = q; c["port_directions"]["QN"] = "output"
+        if qn: c["connections"]["Q"] = qn
+        else: del c["connections"]["Q"]; del c["port_directions"]["Q"]
+        stats["mux selects moved to a latch's QN"] += 1
     changed = True
     while changed:
         changed = False
@@ -213,6 +247,7 @@ def main(fn, out):
         "alu_slice_o": types["ALU_SLICE_O"],
         "add4": types["ADD4"],
         "cmp7": types["CMP7"],
+        "mux5x4": types["MUX5X4"],
     }
     rep = []
     rep.append("cell views after folding: " + ", ".join(f"{k} {v}" for k, v in sorted(types.items())))
