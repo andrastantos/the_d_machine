@@ -5,7 +5,8 @@ Two-pass OpenSTA run on the option-C netlist.
 usage: sta_run.py LIB WORKDIR [PERIOD_NS]
   WORKDIR has cpu_c.v, cpu_c_probe.v, en_probes.json (post.py).
   CLOCK_GEN (default LIB's folder/clock_gen.json, from clockgen.py) describes the clock generator; CLK_PHASE
-  (default sys_clk1) names the output that drives clk, CLK_N_PHASE (default sys_clk5_ef, a follower on sys_clk5) the one that drives clk_n, CLK_2_PHASE (default sys_clk2) clk_2. The generator sets the period (unless PERIOD_NS is
+  (default sys_clk1_ef, the follower on sys_clk1) names the output that drives clk, CLK_N_PHASE (default sys_clk5_ef) the one that drives clk_n, CLK_2_PHASE (default sys_clk2_ef) clk_2;
+  clock nets driven by the same output (clk and clk_sel) load it together. The generator sets the period (unless PERIOD_NS is
   given), the high time and the rise/fall slews on clk, all at the load the clk net puts on it. Without the
   file, clk is an ideal 50 % clock with zero slew.
 
@@ -42,11 +43,11 @@ probes = json.load(open(os.path.join(wd, "en_probes.json")))      # port name ->
 # clk rises at 0. clk_n, if the design has it, is placed relative to clk as the generator makes them.
 netv = open(os.path.join(wd, "cpu_c.v")).read()
 has_clk_n = re.search(r"^\s*input\s+clk_n\s*;", netv, re.M) is not None
-clocks = {"clk": os.environ.get("CLK_PHASE", "sys_clk1")}
+clocks = {"clk": os.environ.get("CLK_PHASE", "sys_clk1_ef")}      # every clock through a follower
 if has_clk_n:
     clocks["clk_n"] = os.environ.get("CLK_N_PHASE", "sys_clk5_ef")   # through a follower: it drives every gated enable
 if re.search(r"^\s*input\s+clk_2\s*;", netv, re.M):
-    clocks["clk_2"] = os.environ.get("CLK_2_PHASE", "sys_clk2")
+    clocks["clk_2"] = os.environ.get("CLK_2_PHASE", "sys_clk2_ef")
 if re.search(r"^\s*input\s+clk_sel\s*;", netv, re.M):  # the early-decoded controls' enable: a follower on clk's output
     clocks["clk_sel"] = os.environ.get("CLK_SEL_PHASE", "sys_clk1_ef")
 FIRST_HALF_CLOCKS = {"clk", "clk_sel"}  # latches on these load in the first half of the phase
@@ -57,6 +58,14 @@ if cg:
               "\n".join(f'puts "NET {c}"\nreport_net -digits 2 {c}' for c in clocks), "clknet")
     for c, body in re.findall(r"NET (\S+)\n(.*?)(?=NET |\Z)", out, re.S):
         loads[c] = float(re.search(r"Total capacitance:\s*([\d.]+)", body).group(1))
+# clock nets on the same generator output (clk and clk_sel both on sys_clk1_ef) load it together
+if loads:
+    shared = {c: sum(loads[o] for o, p in clocks.items() if p == ph) for c, ph in clocks.items()}
+    for c in clocks:
+        if shared[c] != loads[c]:
+            print(f"{c}: {clocks[c]} also drives {', '.join(o for o, p in clocks.items() if p == clocks[c] and o != c)}: "
+                  f"{loads[c]:.0f} pF of its own, {shared[c]:.0f} pF in all")
+    loads = shared
 ref = None
 for c, ph in clocks.items():
     if cg:

@@ -104,7 +104,7 @@ Latch setup is 13 ns for a rising D and 8 ns for a falling D; hold is negative (
    - counts boards;
    - writes `build/synth/cpu_c.v`.
 7. **`clockgen.py`** characterizes the clock generator `circuit_sims/bjt/clock_gen.asc`, the eight outputs and their followers, and writes `lib/clock_gen.json` (see Clock below). `asc2net.py` converts the LTspice schematic.
-8. **`sta_run.py`** and **`sta_report.py`** run OpenSTA in two passes. `clk`, `clk_n` and `clk_2` take their edges and slews from `lib/clock_gen.json`, at the load each net puts on the generator; `CLK_PHASE`, `CLK_N_PHASE` and `CLK_2_PHASE` pick the outputs (default `sys_clk1`, `sys_clk5_ef`, `sys_clk2`; `clk_sel` takes `sys_clk1_ef`), `PERIOD=ns` overrides the period.
+8. **`sta_run.py`** and **`sta_report.py`** run OpenSTA in two passes. `clk`, `clk_n` and `clk_2` take their edges and slews from `lib/clock_gen.json`, at the load each net puts on the generator; `CLK_PHASE`, `CLK_N_PHASE` and `CLK_2_PHASE` pick the outputs (default `sys_clk1_ef`, `sys_clk5_ef`, `sys_clk2_ef`; `clk_sel` takes `sys_clk1_ef`). Clock nets on the same output (`clk` and `clk_sel`) load it together. `PERIOD=ns` overrides the period.
 9. **`hold_phase.py`** repeats the hold check knowing in which phases each latch is enabled (see Hold).
 
 Results are written to `build/`.
@@ -159,12 +159,12 @@ At the 108 pF of the `clk` net:
 
 The CPU has two clock inputs (`rtl/cpu.py`):
 
-- `clk`, from `sys_clk1`. The phase register changes when it rises.
-- `clk_n`, from `sys_clk5` through its follower (`sys_clk5_ef`), as it drives every gated enable (274 pF). It is a separate pin, not an inverter: it falls about 2 ns before `clk` rises.
+- `clk`, from `sys_clk1` through its follower (`sys_clk1_ef`, shared with `clk_sel`). The phase register changes when it rises.
+- `clk_n`, from `sys_clk5` through its follower (`sys_clk5_ef`), as it drives every gated enable (274 pF). It is a separate pin, not an inverter: it falls about 8 ns before `clk` rises.
 
 Every latch enable that is decoded from the phase is ANDed with `clk_n`, in a `ClkGate` that synthesis keeps as one AND2 with `clk_n` on its last level. A latch is then open only in the second half of its phase, and all latches close together when `clk_n` falls, before the phase changes. In the first half of the phase the decode settles, so the enables open cleanly when `clk_n` rises. The phase master latch and the RS-flop clear terms use `clk_n` in place of `~clk`.
 
-The address latch `l_bus_a` is the exception. It passes the address through to the memory, so it must open early in phases 0 and 2, not only when `clk_n` rises. It is enabled by decode & (`clk_n` | `clk_2`), with a third clock input `clk_2` from `sys_clk2`, which rises about 70 ns after `clk`. The latch opens early and still closes with the others.
+The address latch `l_bus_a` is the exception. It passes the address through to the memory, so it must open early in phases 0 and 2, not only when `clk_n` rises. It is enabled by decode & (`clk_n` | `clk_2`), with a third clock input `clk_2` from `sys_clk2_ef`, which rises about 66 ns after `clk`. The latch opens early and still closes with the others.
 
 ## Timing
 
@@ -172,23 +172,23 @@ All results are at 25 °C with the nominal library, at a 500 ns period (2 MHz). 
 
 | Clock | Output | Load | Rises / falls (ns after `clk` rises) | Slew rise / fall |
 |---|---|---|---|---|
-| `clk` | `sys_clk1` | 48 pF | 0 / 242 | 15 / 8 ns |
-| `clk_n` | `sys_clk5` through its follower (`sys_clk5_ef`) | 274 pF | 256 / 498 | 19 / 12 ns |
-| `clk_2` | `sys_clk2` | 15 pF | 68.5 / 312 | 11 / 9 ns |
-| `clk_sel` | `sys_clk1` through its follower (`sys_clk1_ef`) | 318 pF | 5.6 / 249 | 19 / 13 ns |
+| `clk` | `sys_clk1` through its follower (`sys_clk1_ef`) | 48 pF (366 pF with `clk_sel`) | 0 / 244 | 19 / 14 ns |
+| `clk_n` | `sys_clk5` through its follower (`sys_clk5_ef`) | 274 pF | 250 / 492 | 19 / 12 ns |
+| `clk_2` | `sys_clk2` through its follower (`sys_clk2_ef`) | 15 pF | 66 / 308 | 18 / 9 ns |
+| `clk_sel` | the same follower as `clk` (`sys_clk1_ef`) | 318 pF (366 pF with `clk`) | 0 / 244 | 19 / 14 ns |
 
-`clk` and `clk_2` take the plain outputs: at 48 and 15 pF a follower would only slow them down. `clk_sel` enables the early-decoded ALU controls (selects, command, inversions, carry-in). These latches are decoded from the next phase (the phase master) and open in the first half of the phase. That way the ALU starts at the phase change instead of when `clk_n` rises. Inputs arrive, and outputs are required, at the `clk` rising edge. `rst` and `interrupts` are asynchronous (false paths).
+Every clock goes through a follower, so its edges stay put as loads are added; at the light loads of `clk` and `clk_2` that costs a few ns of slew today. `clk` and `clk_sel` share `sys_clk1_ef`. `clk_sel` enables the early-decoded ALU controls (selects, command, inversions, carry-in). These latches are decoded from the next phase (the phase master) and open in the first half of the phase. That way the ALU starts at the phase change instead of when `clk_n` rises. Inputs arrive, and outputs are required, at the `clk` rising edge. `rst` and `interrupts` are asynchronous (false paths).
 
 ### Two-pass STA (`build/synth/sta_report.txt`)
 
 `sta_run.py` treats every latch as a flip-flop that captures and launches when its phase ends, the `clk` rising edge plus its enable's delay:
 
-- Pass 1 measures when each enable falls. Every `clk_n`-gated enable closes 20.1 ns after `clk` rises; `bus_a`'s (gated by `clk_n` | `clk_2`) at 43 ns. For the gated enables, it also checks that the decode settles before `clk_n` rises. The smallest margin is 108 ns.
+- Pass 1 measures when each enable falls. Every `clk_n`-gated enable closes 14.4 ns after `clk` rises; `bus_a`'s (gated by `clk_n` | `clk_2`) at 37 ns. For the gated enables, it also checks that the decode settles before `clk_n` rises. The smallest margin is 102 ns.
 - Pass 2 applies those closing times as clock source latency.
 
 Every latch-to-latch path gets exactly one period, with no time borrowing. That is both pessimistic and blind to paths through latches that are open in the same phase. The phase-aware checks below cover both.
 
-Result: worst slack **+17.2 ns** (`skip`, minimum period 483 ns). Then follow `block_operand` and `block_fetch` (+82 ns), `bus_a` (+92 ns), `bus_d_out` (+105 ns) and `alu_result` (+106 ns).
+Result: worst slack **+17.0 ns** (`skip`, minimum period 483 ns). Then follow `block_operand` and `block_fetch` (+82 ns), `bus_a` (+91 ns), `bus_d_out` (+104 ns) and `alu_result` (+106 ns).
 
 ### Phase-aware setup (`build/synth/setup_phase.txt`)
 
@@ -201,19 +201,19 @@ Result: worst slack **+17.2 ns** (`skip`, minimum period 483 ns). Then follow `b
 - **Groups:** a latch group with several registers is split per register.
 - **Flow-through:** timed with the enable-to-Q delay. The library has no D-to-Q arc.
 
-Result: worst slack **+17.2 ns**, with no flow-through loops.
+Result: worst slack **+17.0 ns**, with no flow-through loops.
 
 | Register | Phase | Slack | Path |
 |---|---|---|---|
-| `skip` | 4 | +17.2 ns | condition from the ALU |
-| `block_fetch` | 5 | +38.7 ns | next PC through the ALU carry chain, then the MMU limit compare |
-| `block_operand` | 1 | +47.7 ns | operand address through the ALU carry chain, then the MMU limit compare |
+| `skip` | 4 | +17.0 ns | condition from the ALU |
+| `block_fetch` | 5 | +44.1 ns | next PC through the ALU carry chain, then the MMU limit compare |
+| `block_operand` | 1 | +53.2 ns | operand address through the ALU carry chain, then the MMU limit compare |
 | `inst` | 0 | +61.2 ns | memory read data (memory timing not modelled yet) |
 | `bus_d_out` | 0, 2 | +73.9 ns | |
 
-`skip` is limited by its enable: like every gated enable it closes 20.1 ns after `clk` rises. Before the `ClkGate` cell, ABC had placed `clk_n` deeper in some enables, which closed them up to 40 ns after `clk` and gave their paths the extra time.
+`skip` is limited by its enable: like every gated enable it closes 14.4 ns after `clk` rises. Before the `ClkGate` cell, ABC had placed `clk_n` deeper in some enables, which closed them up to 40 ns after `clk` and gave their paths the extra time.
 
-The early-decoded latches on `clk_sel` are also checked against the end of the first half. `alu_a_select_r0` passes its data through as late as 69 ns into phase 1, with 174 ns to spare before `clk` falls.
+The early-decoded latches on `clk_sel` are also checked against the end of the first half. `alu_a_select_r0` passes its data through as late as 69 ns into phase 1, with 175 ns to spare before `clk` falls.
 
 Two pessimisms remain:
 
@@ -226,7 +226,7 @@ Two pessimisms remain:
 - `hold_phase.py` evaluates every enable in the mapped netlist for each value of the phase register, with all other latch outputs unknown. That gives the phases in which each latch group can open, matching the RTL (`pc` in phases 1 and 5, `r0`/`r1`/`sp` in 5, `alu_result` in 0, 3 and 4, …).
 - A latch closing at the end of phase p is then checked only against sources open in phase p, or in the next phase from when they open. In earlier netlists this cleared `r0`, `r1` and `sp` from `alu_result` (−9 ns in pass 2): `alu_result` next opens 276 ns into phase 0.
 - Early-decoded (first-half) destinations are checked per phase, with the phase master held at that phase.
-- **Result:** worst slack **+15.0 ns** (`bus_a` from the early-decoded ALU controls, both open in phase 0). From the inputs, the smallest margin is +19.3 ns (`bus_d_out` from `bus_d_in`, with memory hold time assumed zero). It was −0.2 ns while `l_bus_d`'s enable closed at 39.6 ns. First-half latches clear the second-half sources of their phase by 33 ns or more.
+- **Result:** worst slack **+11.5 ns** (the phase register from the phase master, both open in phase 0). From the inputs, the smallest margin is +25.1 ns (`bus_d_out` from `bus_d_in`, with memory hold time assumed zero). It was −0.2 ns while `l_bus_d`'s enable closed at 39.6 ns. First-half latches clear the second-half sources of their phase by 26 ns or more: `clk` falls 6.5 ns before `clk_n` rises.
 
 ## Next steps
 
