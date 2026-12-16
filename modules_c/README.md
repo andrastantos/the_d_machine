@@ -58,13 +58,13 @@ Notes on the boards:
 
 ## Cell library (`lib/tdm_c.lib`)
 
-Characterized in ngspice at 25 °C. Delays are measured at 50 % of VCC, slews at 20–80 %. The tables cover input slew 5–100 ns × load 3–300 pF.
+Characterized in ngspice at 25 °C, and at −25, 0, 70 and 125 °C in `lib/-25C/`, `lib/0C/`, `lib/70C/` and `lib/125C/` (each with its own `char.json`, `clock_gen.json` and `tdm_c.lib`). The libraries are kept in git: a full characterization takes over an hour per corner. Delays are measured at 50 % of VCC, slews at 20–80 %. The tables cover input slew 5–100 ns × load 3–300 pF (the latch outputs up to 700 pF).
 
 Each input capacitance is the charge drawn by a full 0↔3.3 V swing, plus 3 pF for trace, connector and backplane. A gate input comes to about 15 pF. The small-signal values in `char.json` (`caps_ss`) are much larger on a conducting PNP and are not used.
 
 - **AOI 3×2 board** (area 0.2 board): `AO222 AO221 AO211 AO22 AO21 OR3 OR2` and their inverting forms `AOI…`/`NOR…`. Each name is one gate with its product inputs tied high or low as needed; `AO…` is the `OUT` pin, `AOI…` is `~OUT`.
 - **2-input board** (area 0.1): `AND2 NAND2`, and `BUF INV` (B tied high).
-- **`LATCH`** (area 0.125): one bit of `latch8`. For STA it is written as a flip-flop clocked by `EN` (see Timing).
+- **`LATCH`** (area 0.125): one bit of `latch8`. For STA it is written as a flip-flop clocked by `EN` (see Timing). Inside the board `Q` is driven from `QN`, so `EN`→`Q` depends on the load on `QN` as much as on `Q`'s own. `LATCH` is timed with `QN` at 100 pF; `LATCH_QN30` and `LATCH_QN300` are the same bit with `QN` at 30 and 300 pF. Synthesis maps every latch to `LATCH`, and the STA swaps each to the variant covering its `QN` load. `QN`'s own arcs are timed with `Q` at 100 pF: `Q`'s load hardly affects them.
 - **`RSL`** (area 0.2): the RS flop, one AOI 3×2 gate with feedback.
 - **`DEC38`** (area 1).
 - **`ALU_SLICE_E`, `ALU_SLICE_O`** (area 1).
@@ -79,7 +79,8 @@ Typical values at 15 ns input slew, 10 pF load:
 | gate `OUT` | 16 ns rising, 24 ns falling |
 | mux board `y` (data or select in) | 16 ns rising, 26 ns falling |
 | mux board `yn` | 13 ns rising, 11 ns falling |
-| latch EN→Q | 16 ns rising, 37 ns falling |
+| latch EN→Q (`QN` at 30 / 100 / 300 pF) | 17 / 19 / 22 ns rising, 39 / 45 / 66 ns falling |
+| latch EN→QN | 23 ns rising, 11 ns falling |
 | decoder address → output | 12–25 ns |
 | decoder enable → output | 40–44 ns |
 | slice carry in → fast carry out (30 ns slew, 30 pF) | 17 ns rising, 13 ns falling |
@@ -88,7 +89,9 @@ Latch setup is 13 ns for a rising D and 8 ns for a falling D; hold is negative (
 
 ## Flow (`flow/`)
 
-`flow/run_all.sh [boards] [extract] [char] [clock] [lib] [synth] [sta]` runs the steps. The default is `extract lib synth sta`; `char` takes about 20 minutes on one core, `clock` about 20 seconds.
+`flow/run_all.sh [boards] [extract] [char] [clock] [lib] [synth] [sta] [corners]` runs the steps. The default is `extract lib synth sta`; `char` takes about 20 minutes on one core, `clock` about 20 seconds.
+
+`CHAR_TEMP=C` runs `char`, `clock`, `lib` and `sta` at another temperature: the library goes to `lib/<C>C/`, and `sta` times a copy of the 25 °C mapping in `build/synth_<C>C/`. Synthesis always maps with the 25 °C library. `CORNERS="-25 0 25 70 125" flow/run_all.sh corners` times every corner (about a minute each once the libraries exist; a missing library is built first) and prints one line per corner.
 
 1. **`gen_boards.py`** writes the schematics (new UUIDs on every run); **`gen_clock.py`** converts the clock generator's LTspice schematic.
 2. **`sch2net.py`** extracts the netlists.
@@ -104,7 +107,7 @@ Latch setup is 13 ns for a rising D and 8 ns for a falling D; hold is negative (
    - counts boards;
    - writes `build/synth/cpu_c.v`.
 7. **`clockgen.py`** characterizes the clock generator `circuit_sims/bjt/clock_gen.asc`, the eight outputs and their followers, and writes `lib/clock_gen.json` (see Clock below). `asc2net.py` converts the LTspice schematic.
-8. **`sta_run.py`** and **`sta_report.py`** run OpenSTA in two passes. `clk`, `clk_n` and `clk_2` take their edges and slews from `lib/clock_gen.json`, at the load each net puts on the generator; `CLK_PHASE`, `CLK_N_PHASE` and `CLK_2_PHASE` pick the outputs (default `sys_clk1_ef`, `sys_clk5_ef`, `sys_clk2_ef`; `clk_sel` takes `sys_clk1_ef`). Clock nets on the same output (`clk` and `clk_sel`) load it together. `PERIOD=ns` overrides the period.
+8. **`sta_run.py`** and **`sta_report.py`** run OpenSTA in two passes. Each latch is first swapped (`replace_cell`) to the `LATCH` variant for its `QN` load, recorded in `latch_qn.json`. `clk`, `clk_n` and `clk_2` take their edges and slews from `lib/clock_gen.json`, at the load each net puts on the generator; `CLK_PHASE`, `CLK_N_PHASE` and `CLK_2_PHASE` pick the outputs (default `sys_clk1_ef`, `sys_clk5_ef`, `sys_clk2_ef`; `clk_sel` takes `sys_clk1_ef`). Clock nets on the same output (`clk` and `clk_sel`) load it together. `PERIOD=ns` overrides the period.
 9. **`hold_phase.py`** repeats the hold check knowing in which phases each latch is enabled (see Hold).
 
 Results are written to `build/`.
@@ -168,7 +171,7 @@ The address latch `l_bus_a` is the exception. It passes the address through to t
 
 ## Timing
 
-All results are at 25 °C with the nominal library, at a 500 ns period (2 MHz). The flow derives the clocks from the generator at the load each net puts on it:
+The detailed results below are at 25 °C (see Temperature corners for the others), at a 500 ns period (2 MHz). The flow derives the clocks from the generator at the load each net puts on it:
 
 | Clock | Output | Load | Rises / falls (ns after `clk` rises) | Slew rise / fall |
 |---|---|---|---|---|
@@ -183,12 +186,12 @@ Every clock goes through a follower, so its edges stay put as loads are added; a
 
 `sta_run.py` treats every latch as a flip-flop that captures and launches when its phase ends, the `clk` rising edge plus its enable's delay:
 
-- Pass 1 measures when each enable falls. Every `clk_n`-gated enable closes 14.4 ns after `clk` rises; `bus_a`'s (gated by `clk_n` | `clk_2`) at 37 ns. For the gated enables, it also checks that the decode settles before `clk_n` rises. The smallest margin is 102 ns.
+- Pass 1 measures when each enable falls. Every `clk_n`-gated enable closes 14.4 ns after `clk` rises; `bus_a`'s (gated by `clk_n` | `clk_2`) at 37 ns. For the gated enables, it also checks that the decode settles before `clk_n` rises. The smallest margin is 104 ns.
 - Pass 2 applies those closing times as clock source latency.
 
 Every latch-to-latch path gets exactly one period, with no time borrowing. That is both pessimistic and blind to paths through latches that are open in the same phase. The phase-aware checks below cover both.
 
-Result: worst slack **+17.0 ns** (`skip`, minimum period 483 ns). Then follow `block_operand` and `block_fetch` (+82 ns), `bus_a` (+91 ns), `bus_d_out` (+104 ns) and `alu_result` (+106 ns).
+Result: worst slack **+18.7 ns** (`skip`, minimum period 481 ns). Then follow `block_operand` and `block_fetch` (+84 ns), `bus_a` (+93 ns), `bus_d_out` (+106 ns) and `alu_result` (+107 ns).
 
 ### Phase-aware setup (`build/synth/setup_phase.txt`)
 
@@ -201,19 +204,21 @@ Result: worst slack **+17.0 ns** (`skip`, minimum period 483 ns). Then follow `b
 - **Groups:** a latch group with several registers is split per register.
 - **Flow-through:** timed with the enable-to-Q delay. The library has no D-to-Q arc.
 
-Result: worst slack **+17.0 ns**, with no flow-through loops.
+Result: worst slack **+34.6 ns**, with no flow-through loops.
 
 | Register | Phase | Slack | Path |
 |---|---|---|---|
-| `skip` | 4 | +17.0 ns | condition from the ALU |
-| `block_fetch` | 5 | +44.1 ns | next PC through the ALU carry chain, then the MMU limit compare |
-| `block_operand` | 1 | +53.2 ns | operand address through the ALU carry chain, then the MMU limit compare |
-| `inst` | 0 | +61.2 ns | memory read data (memory timing not modelled yet) |
-| `bus_d_out` | 0, 2 | +73.9 ns | |
+| `skip` | 4 | +34.6 ns | condition, from a latch loaded in the phase before |
+| `block_operand` | 1 | +50.4 ns | operand address through the ALU carry chain, then the MMU limit compare |
+| `inst` | 0 | +60.1 ns | memory read data (memory timing not modelled yet) |
+| `bus_d_out` | 0, 2 | +72.8 ns | |
+| `block_fetch` | 5 | +88.8 ns | next PC through the ALU carry chain, then the MMU limit compare |
 
-`skip` is limited by its enable: like every gated enable it closes 14.4 ns after `clk` rises. Before the `ClkGate` cell, ABC had placed `clk_n` deeper in some enables, which closed them up to 40 ns after `clk` and gave their paths the extra time.
+Until the latch variants, every latch was timed as if its `QN` carried the same load as `Q`. `alu_cmd_nor` drives `cout_1` on all 16 ALU slices (634 pF) from `Q` but only 79 pF from `QN`; it was timed at 137 ns `EN`→`Q` at −25 °C instead of about 52 ns, which put `skip` and `block_fetch` at −18 ns there and +17 / +44 ns at 25 °C.
 
-The early-decoded latches on `clk_sel` are also checked against the end of the first half. `alu_a_select_r0` passes its data through as late as 69 ns into phase 1, with 175 ns to spare before `clk` falls.
+Like every gated enable, `skip`'s closes 14.4 ns after `clk` rises. Before the `ClkGate` cell, ABC had placed `clk_n` deeper in some enables, which closed them up to 40 ns after `clk` and gave their paths the extra time.
+
+The early-decoded latches on `clk_sel` are also checked against the end of the first half. `alu_a_select_r0` passes its data through as late as 72 ns into phase 1, with 172 ns to spare before `clk` falls.
 
 Two pessimisms remain:
 
@@ -228,9 +233,26 @@ Two pessimisms remain:
 - Early-decoded (first-half) destinations are checked per phase, with the phase master held at that phase.
 - **Result:** worst slack **+11.5 ns** (the phase register from the phase master, both open in phase 0). From the inputs, the smallest margin is +25.1 ns (`bus_d_out` from `bus_d_in`, with memory hold time assumed zero). It was −0.2 ns while `l_bus_d`'s enable closed at 39.6 ns. First-half latches clear the second-half sources of their phase by 26 ns or more: `clk` falls 6.5 ns before `clk_n` rises.
 
+### Temperature corners (`build/synth_<C>C/`)
+
+The 25 °C mapping, timed with each corner's library and clocks (`flow/run_all.sh corners`):
+
+| Corner | Setup (phase-aware) | Two-pass | `block_operand` | `block_fetch` | Hold | Decode settle margin |
+|---|---|---|---|---|---|---|
+| −25 °C | **+14.8 ns** (`skip`) | −1.8 ns | +17.6 ns | +50.3 ns | +14.2 ns (`bus_a` from its own enable group) | 94 ns |
+| 0 °C | +27.0 ns (`skip`) | +10.8 ns | +38.4 ns | +74.9 ns | +12.6 ns | 100 ns |
+| 25 °C | +34.6 ns (`skip`) | +18.7 ns | +50.4 ns | +88.8 ns | +11.5 ns | 104 ns |
+| 70 °C | +39.6 ns (`skip`) | +24.0 ns | +59.2 ns | +93.7 ns | +10.5 ns | 109 ns |
+| 125 °C | +36.5 ns (`skip`) | +21.7 ns | +54.5 ns | +80.8 ns | +8.8 ns | 109 ns |
+
+- Every corner passes setup and hold at 500 ns. The two-pass check fails by 1.8 ns at −25 °C, but it is the pessimistic one: the phase-aware check passes there.
+- Cold is the slow corner: the gates' inverting stages and the latch's `Q` slow down. −25 °C is a margin target rather than an operating point.
+- Hold shrinks as it gets hotter: the phase register from the phase master, both open in phase 0, is +8.8 ns at 125 °C. From the inputs, the smallest margin is 24.5–26.5 ns at every corner.
+- The clocks barely move with temperature: `clk_n` rises at 250.2–250.9 ns, and the `clk` slew is 22 ns rising at −25 °C against 17–19 ns elsewhere.
+- Each latch is timed with the upper edge of its `QN` bucket (30, 100 or 300 pF). That is safe for setup; for hold it makes `Q` up to a few ns slower than it is.
+
 ## Next steps
 
 - Recognize nets that keep their value across a phase change for each instruction word, to remove the `bus_a` pessimism.
-- Other corners: only 25 °C is characterized.
 - Memory timing on the `bus_a` → `bus_d_in` paths (currently zero).
 - Decide the transistor budget for `latch8` and the slice boards.
