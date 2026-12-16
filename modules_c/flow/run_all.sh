@@ -15,7 +15,8 @@
 #   synth    synth/build/Cpu.sv -> build/synth/ (mapped netlist, with lib/tdm_c.lib, board count in boards.txt)
 #   sta      two-pass OpenSTA run -> build/synth/sta_summary.txt, per-register summary on stdout;
 #            phase-aware hold check -> build/synth/hold_phase.txt;
-#            phase-aware setup check -> build/synth/setup_phase.txt (PHASES=... for a what-if, see setup_phase.py)
+#            phase-aware setup check -> build/synth/setup_phase.txt (PHASES=... for a what-if, see setup_phase.py);
+#            glitch check of the latch enables and RS inputs -> build/synth/glitch_phase.txt
 #            (period from lib/clock_gen.json; PERIOD=ns overrides it)
 #   corners  sta at every temperature in CORNERS (default "0 70"), building a corner's library first only if
 #            lib/<C>C/tdm_c.lib is missing; one summary line per corner, reports in build/synth_<C>C/
@@ -53,13 +54,16 @@ for step in $steps; do
              python3 $here/hold_phase.py $lib/tdm_c.lib $syn > /dev/null
              sed -n '/^Pass-2 hold/,$p' $syn/hold_phase.txt
              python3 $here/setup_phase.py $lib/tdm_c.lib $syn > /dev/null
-             sed -n '/^register/,/^(registers/p;/^Flow-through loops/,$p' $syn/setup_phase.txt ;;
+             sed -n '/^register/,/^(registers/p;/^Flow-through loops/,$p' $syn/setup_phase.txt
+             python3 $here/glitch_phase.py $lib/tdm_c.lib $syn > /dev/null
+             tail -1 $syn/glitch_phase.txt ;;
     corners) for t in ${CORNERS:-0 70}; do
                if [ "$t" = 25 ]; then l=$mc/lib; d=$mc/build/synth; else l=$mc/lib/${t}C; d=$mc/build/synth_${t}C; fi
                if [ ! -f $l/tdm_c.lib ]; then CHAR_TEMP=$t $0 char clock lib; fi
                CHAR_TEMP=$t $0 sta > /dev/null
                echo "$t C: setup $(grep -o 'Worst phase-aware setup slack: [-0-9.]* ns' $d/setup_phase.txt | grep -o '[-0-9.]* ns'),"\
-                    "hold $(grep -o 'Worst phase-aware hold slack: [-0-9.]* ns' $d/hold_phase.txt | grep -o '[-0-9.]* ns')  ($d)"
+                    "hold $(grep -o 'Worst phase-aware hold slack: [-0-9.]* ns' $d/hold_phase.txt | grep -o '[-0-9.]* ns'),"\
+                    "enable settle $(grep -o 'Worst decode settle margin: [-0-9.]* ns' $d/glitch_phase.txt | grep -o '[-0-9.]* ns')  ($d)"
              done ;;
     *) echo "unknown step $step"; exit 1 ;;
   esac
