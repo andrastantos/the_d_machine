@@ -238,6 +238,9 @@ class Sequencer(Module):
         l_intdis_prev = HighLatch()
         l_intdis = HighLatch()
         l_was_branch = HighLatch()
+        # Set for the instruction the CPU forced in place of the fetch to enter the interrupt handler (captured with
+        # the fetch in phase 0, held for the whole instruction)
+        l_int_cycle = HighLatch()
 
         #phase = Wire(Number(min_val=0,max_val=5))
         phase = Wire(Unsigned(3))
@@ -454,7 +457,9 @@ class Sequencer(Module):
             0,   # compute opb offset
             0,   # skip-cycle for SWAP only
             SelectOne(
-                self.inst_field_opcode == INST_SWAP,   0,
+                # SWAP against $pc stores the next instruction's address, except when entering an interrupt: then the
+                # interrupted instruction's (l_pc already holds it, the fetch it replaced advanced it)
+                self.inst_field_opcode == INST_SWAP,   (self.inst_field_opa == OPA_PC) & ~l_int_cycle.output_port,
                 self.inst_field_opcode == INST_OR,     0,
                 self.inst_field_opcode == INST_AND,    0,
                 self.inst_field_opcode == INST_XOR,    0,
@@ -570,7 +575,18 @@ class Sequencer(Module):
         )
         int_dis_next = Wire(logic)
 
-        l_intdis_prev.input_port <<= l_intdis.output_port
+        # As in cpu.py: INTDIS (l_intdis_prev, what the CPU acts on) changes at phase 1, from l_intdis (an SWAPI's flip,
+        # loaded in phases 3 and 4) or l_int_cycle (the interrupt instruction). So the instruction after an SWAPI that
+        # enables interrupts still executes before a pending interrupt is taken, and the handler starts with interrupts
+        # disabled. The interrupt instruction is an SWAPI too, but its flip is suppressed.
+        serve_interrupt = Wire(logic)    # typed: it closes a loop through l_int_cycle and l_intdis_prev
+        serve_interrupt <<= ~l_intdis_prev.output_port & self.interrupt
+        l_int_cycle.input_port <<= serve_interrupt
+        l_int_cycle.latch_port <<= phase == 0
+        l_intdis_prev.input_port <<= l_intdis.output_port | l_int_cycle.output_port
+        # Interrupts are disabled out of reset (as in cpu.py)
+        l_intdis.reset_value_port <<= 1
+        l_intdis_prev.reset_value_port <<= 1
         l_intdis.latch_port <<= Select(phase,
             0,
             0,
@@ -579,9 +595,9 @@ class Sequencer(Module):
             1,
             0
         )
-        int_dis_next <<= (l_intdis_prev.output_port ^ (self.inst_field_opcode == INST_SWAP) & ~self.inst_field_d) | self.rst
+        int_dis_next <<= (l_intdis_prev.output_port ^ (self.inst_field_opcode == INST_SWAP) & ~self.inst_field_d & ~l_int_cycle.output_port) | self.rst
         l_intdis.input_port <<= int_dis_next
-        self.intdis <<= l_intdis.output_port
+        self.intdis <<= l_intdis_prev.output_port
 
         """
         Swap is very difficult! We might need an extra latch to implement it.
