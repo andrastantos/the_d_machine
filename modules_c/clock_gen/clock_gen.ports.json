@@ -1,0 +1,43 @@
+{
+ "pins": {
+  "sys_clk1": "B12",
+  "sys_clk2": "B13",
+  "sys_clk3": "B14",
+  "sys_clk4": "B15",
+  "sys_clk5": "B16",
+  "sys_clk6": "B17",
+  "sys_clk7": "B18",
+  "sys_clk8": "B19",
+  "sys_clk1_ef": "B20",
+  "sys_clk2_ef": "B21",
+  "sys_clk3_ef": "B22",
+  "sys_clk4_ef": "B23",
+  "sys_clk5_ef": "B24",
+  "sys_clk6_ef": "B25",
+  "sys_clk7_ef": "B26",
+  "sys_clk8_ef": "B27",
+  "CLK_RST": "B28",
+  "GND": "A10,A11",
+  "VCC": "B10,B11"
+ },
+ "inputs": [],
+ "outputs": [
+  "sys_clk1",
+  "sys_clk2",
+  "sys_clk3",
+  "sys_clk4",
+  "sys_clk5",
+  "sys_clk6",
+  "sys_clk7",
+  "sys_clk8",
+  "sys_clk1_ef",
+  "sys_clk2_ef",
+  "sys_clk3_ef",
+  "sys_clk4_ef",
+  "sys_clk5_ef",
+  "sys_clk6_ef",
+  "sys_clk7_ef",
+  "sys_clk8_ef",
+  "CLK_RST"
+ ]
+}

@@ -3,7 +3,7 @@
 #
 #   run_all.sh [step ...]      steps: boards extract char clock lib synth sta   (default: extract lib synth sta)
 #
-#   boards   regenerate aoi32/ nand2/ latch8/ alu_slice_e/ alu_slice_o/ add4/ cmp7/ mux5x4/ schematics (new UUIDs: only when the generator changed)
+#   boards   regenerate aoi32/ nand2/ latch8/ alu_slice_e/ alu_slice_o/ add4/ cmp7/ mux5x4/ clock_gen/ schematics (new UUIDs: only when the generator changed)
 #   extract  netlists from the schematics (sch2net.py) into build/boards/
 #   char     ngspice characterization -> lib/char.json   (about 20 minutes on one core)
 #   clock    clock generator (circuit_sims/bjt/clock_gen.asc) -> lib/clock_gen.json   (about 2 minutes)
@@ -21,7 +21,7 @@ build=$mc/build
 steps=${*:-extract lib synth sta}
 for step in $steps; do
   case $step in
-    boards)  python3 $here/gen_boards.py $mc ;;
+    boards)  python3 $here/gen_boards.py $mc && python3 $here/gen_clock.py $mc ;;
     extract)
       for b in aoi32 nand2 latch8 alu_slice_e alu_slice_o add4 cmp7 mux5x4; do
         mkdir -p $build/boards/$b
