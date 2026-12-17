@@ -867,9 +867,11 @@ class Sequencer(Module):
         # when clk_n rises. clk_2 | clk_n is high from about 70 ns after clk rises until clk_n falls: the latch opens
         # early and still closes with the others, before the phase changes. The phase term is decoded early: the phase
         # decode settles after clk_2 rises, which would leave the latch open for a few ns at the start of phases 1 and
-        # 3/4 (or open it while the phase bits change).
-        self.l_bus_a_ld <<= clk_gate(early(or_gate(next_phase_decoder.decode(0), next_phase_decoder.decode(2)), self.clk),
-                                     or_gate(self.clk_n, self.clk_2))
+        # 3/4 (or open it while the phase bits change). The clocks are combined in the gate itself (ClkGate2, one AO22):
+        # with an OR of the clocks in front of an AND, the enable closed so late after clk_n fell that the early term,
+        # rising at the next phase start, could reopen it briefly.
+        self.l_bus_a_ld <<= clk_gate2(early(or_gate(next_phase_decoder.decode(0), next_phase_decoder.decode(2)), self.clk),
+                                      self.clk_n, self.clk_2)
 
         self.l_bus_d_ld <<= gated(SelectOne(
             phase0, 1,
@@ -1160,6 +1162,19 @@ class ClkGate(Module):
     def body(self):
         self.y <<= and_gate(self.en, self.clk)
 
+class ClkGate2(Module):
+    """A latch enable gated by either of two clocks: y = en & clk_a | en & clk_b, as one AND-OR gate (AO22) with the
+    clocks on its last level. Kept as a cell like ClkGate. One gate level instead of an OR of the clocks followed by an
+    AND: the enable closes one gate delay after the clocks fall, before a decode that switches at the next phase start
+    (decoded early) can reopen it."""
+    en = Input(logic)
+    clk_a = Input(logic)
+    clk_b = Input(logic)
+    y = Output(logic)
+
+    def body(self):
+        self.y <<= or_gate(and_gate(self.en, self.clk_a), and_gate(self.en, self.clk_b))
+
 def early(sig, clk):
     """A latch open while clk is high, in the first half of the phase: it takes a signal that only changes in the
     second half of the previous phase and changes once, at the start of the phase. See Sequencer's early decode."""
@@ -1172,6 +1187,13 @@ def clk_gate(en, clk):
     g = ClkGate()
     g.en <<= en
     g.clk <<= clk
+    return g.y
+
+def clk_gate2(en, clk_a, clk_b):
+    g = ClkGate2()
+    g.en <<= en
+    g.clk_a <<= clk_a
+    g.clk_b <<= clk_b
     return g.y
 
 class Board_Mux5x4(Module):

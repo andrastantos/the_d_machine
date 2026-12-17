@@ -73,8 +73,12 @@ if "module Board_Mux5x4" in src:
           "  MUX5X4 u0 (" + ", ".join(c) + ");", "endmodule", ""]
 # clock-gated latch enable: one AND2 with the clock on its last level, so ABC can't push the clock deeper into the
 # decode (an enable then closes one gate delay after the clock falls)
-if "module ClkGate" in src:
+if re.search(r"module ClkGate\b", src):
     w += ["module ClkGate (input en, input clk, output y);", "  AND2 u0 (.A(en), .B(clk), .Y(y));", "endmodule", ""]
+# gated by either of two clocks (bus_a: clk_n | clk_2): one AO22, the clocks on its last level
+if re.search(r"module ClkGate2\b", src):
+    w += ["module ClkGate2 (input en, input clk_a, input clk_b, output y);",
+          "  AO22 u0 (.A1(en), .A2(clk_a), .B1(en), .B2(clk_b), .Y(y));", "endmodule", ""]
 open(os.path.join(out, "wrappers.v"), "w").write("\n".join(w))
 
 open(os.path.join(out, "latch_map.v"), "w").write("""// Yosys latch primitives -> LATCH (one bit of the 8-bit latch board)
