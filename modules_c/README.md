@@ -109,7 +109,7 @@ Latch setup is 13 ns for a rising D and 8 ns for a falling D; hold is negative (
 7. **`clockgen.py`** characterizes the clock generator `circuit_sims/bjt/clock_gen.asc`, the eight outputs and their followers, and writes `lib/clock_gen.json` (see Clock below). `asc2net.py` converts the LTspice schematic.
 8. **`sta_run.py`** and **`sta_report.py`** run OpenSTA in two passes. Each latch is first swapped (`replace_cell`) to the `LATCH` variant for its `QN` load, recorded in `latch_qn.json`. `clk`, `clk_n` and `clk_2` take their edges and slews from `lib/clock_gen.json`, at the load each net puts on the generator; `CLK_PHASE`, `CLK_N_PHASE` and `CLK_2_PHASE` pick the outputs (default `sys_clk1_ef`, `sys_clk5_ef`, `sys_clk2_ef`; `clk_sel` takes `sys_clk1_ef`). Clock nets on the same output (`clk` and `clk_sel`) load it together. `PERIOD=ns` overrides the period.
 9. **`hold_phase.py`** repeats the hold check knowing in which phases each latch is enabled (see Hold).
-10. **`setup_phase.py`** does the same for setup (see Phase-aware setup), and **`glitch_phase.py`** checks that the latch enables and RS-flop inputs can't glitch (see Glitch check).
+10. **`setup_phase.py`** does the same for setup (see Phase-aware setup), and **`glitch_phase.py`** checks that the latch enables and RS-flop inputs can't glitch, and times the opening and closing of each against its decode (see Glitch check).
 
 Results are written to `build/`.
 
@@ -117,7 +117,7 @@ Results are written to `build/`.
 
 | Board | Count |
 |---|---|
-| AOI 3×2 (140 gates + 9 RS flops = 149 gates) | 30 |
+| AOI 3×2 (139 gates + 9 RS flops = 148 gates) | 30 |
 | 2-input gate (147 gates) | 15 |
 | 8-bit latch (189 bits in 18 enable/set groups) | 29 |
 | 3→8 decoder | 9 |
@@ -168,7 +168,7 @@ The CPU has two clock inputs (`rtl/cpu.py`):
 
 Every latch enable that is decoded from the phase is ANDed with `clk_n`, in a `ClkGate` that synthesis keeps as one AND2 with `clk_n` on its last level. A latch is then open only in the second half of its phase, and all latches close together when `clk_n` falls, before the phase changes. In the first half of the phase the decode settles, so the enables open cleanly when `clk_n` rises. The phase master latch and the RS-flop clear terms use `clk_n` in place of `~clk`.
 
-The address latch `l_bus_a` is the exception. It passes the address through to the memory, so it must open early in phases 0 and 2, not only when `clk_n` rises. It is enabled by decode & (`clk_n` | `clk_2`), with a third clock input `clk_2` from `sys_clk2_ef`, which rises about 66 ns after `clk`. The latch opens early and still closes with the others. Its phase term is decoded early (from the phase master, in a latch open in the first half of the phase, like the ALU controls): decoded from the phase register it settled after `clk_2` rose.
+The address latch `l_bus_a` is the exception. It passes the address through to the memory, so it must open early in phases 0 and 2, not only when `clk_n` rises. It is enabled by decode·`clk_n` | decode·`clk_2`, one AO22 (`ClkGate2`, the clocks on its last level), with a third clock input `clk_2` from `sys_clk2_ef`, which rises about 66 ns after `clk`. The latch opens early and still closes with the others. Its phase term is decoded early (from the phase master, in a latch open in the first half of the phase, like the ALU controls): decoded from the phase register it settled after `clk_2` rose. The clocks are combined in the AO22 rather than by an OR in front of the AND: with the extra gate level the enable closed so late after `clk_n` fell that the early term, rising at the next phase start, could win the race and reopen the latch briefly (see Glitch check).
 
 ## Timing
 
@@ -189,12 +189,12 @@ Memory: a read takes up to 400 ns. Read data (`bus_d_in`) arrives at the latest 
 
 `sta_run.py` treats every latch as a flip-flop that captures and launches when its phase ends, the `clk` rising edge plus its enable's delay:
 
-- Pass 1 measures when each enable falls. Every `clk_n`-gated enable closes 14.4 ns after `clk` rises; `bus_a`'s (gated by `clk_n` | `clk_2`) at 37 ns. For the gated enables, it also checks that the decode settles before the clock term opens the enable (`clk_n`, or `clk_2` for `bus_a`); a path from a first-half latch only changes the decode, as the clock term is low then. The smallest margin is 58 ns (`bus_a`), the others 99 ns or more (from the phase register and first-half latches; the glitch check below includes every latch).
+- Pass 1 measures when each enable falls. Every `clk_n`-gated enable closes 14.4 ns after `clk` rises; `bus_a`'s (gated by `clk_n` | `clk_2`) at 15.6 ns. For the gated enables, it also checks that the decode settles before the clock term opens the enable (`clk_n`, or `clk_2` for `bus_a`); a path from a first-half latch only changes the decode, as the clock term is low then. The smallest margin is 42 ns (`bus_a`), the others 99 ns or more (from the phase register and first-half latches; the glitch check below includes every latch).
 - Pass 2 applies those closing times as clock source latency.
 
 Every latch-to-latch path gets exactly one period, with no time borrowing. That is both pessimistic and blind to paths through latches that are open in the same phase. The phase-aware checks below cover both.
 
-Result: worst slack **+18.7 ns** (`skip`, minimum period 481 ns). Then follow `inst` (+57 ns, from memory), `bus_d_out` (+73 ns), `block_operand` and `block_fetch` (+84 ns) and `bus_a` (+93 ns).
+Result: worst slack **+34.6 ns** (`skip`, minimum period 465 ns). Then follow `inst` (+57 ns, from memory), `bus_d_out` (+73 ns), `bus_a` (+88 ns) and `block_operand` and `block_fetch` (+100 ns). Since `bus_a`'s enable closes sooner, its latch launches sooner in pass 2, and the paths through it gain about 16 ns.
 
 ### Phase-aware setup (`build/synth/setup_phase.txt`)
 
@@ -240,19 +240,19 @@ Two pessimisms remain:
 
 The 25 °C mapping, timed with each corner's library and clocks (`flow/run_all.sh corners`):
 
-| Corner | Setup (phase-aware) | Two-pass | `block_operand` | `block_fetch` | `inst` from memory | Hold | Enable settle margin |
-|---|---|---|---|---|---|---|---|
-| −25 °C | **+14.8 ns** (`skip`) | −1.8 ns | +17.5 ns | +50.3 ns | +55.9 ns | +14.0 ns | +54.1 ns |
-| 0 °C | +27.0 ns (`skip`) | +10.8 ns | +38.4 ns | +74.9 ns | +56.5 ns | +12.4 ns | +52.6 ns |
-| 25 °C | +34.6 ns (`skip`) | +18.7 ns | +47.4 ns (from memory) | +88.8 ns | +57.2 ns | +11.3 ns | +51.2 ns |
-| 70 °C | +39.6 ns (`skip`) | +24.0 ns | +52.7 ns (from memory) | +93.7 ns | +57.9 ns | +10.2 ns | +49.2 ns |
-| 125 °C | +36.4 ns (`skip`) | +21.7 ns | +47.4 ns (from memory) | +80.8 ns | +57.1 ns | +8.8 ns | +46.6 ns |
+| Corner | Setup (phase-aware) | Two-pass | `block_operand` (from memory) | `block_fetch` | `inst` from memory | Hold | Enable settle margin | Enable closing margin |
+|---|---|---|---|---|---|---|---|---|
+| −25 °C | **+14.8 ns** (`skip`) | +14.7 ns | +22.0 ns | +50.3 ns | +55.9 ns | +14.0 ns | +37.3 ns | +23.3 ns |
+| 0 °C | +27.0 ns (`skip`) | +27.0 ns | +38.7 ns | +74.9 ns | +56.5 ns | +12.4 ns | +36.1 ns | +23.6 ns |
+| 25 °C | +34.6 ns (`skip`) | +34.6 ns | +50.1 ns | +88.8 ns | +57.2 ns | +11.3 ns | +35.0 ns | +23.9 ns |
+| 70 °C | +39.6 ns (`skip`) | +39.6 ns | +58.4 ns | +93.7 ns | +57.9 ns | +10.2 ns | +33.3 ns | +24.6 ns |
+| 125 °C | +38.0 ns (`skip`) | +38.0 ns | +50.1 ns | +82.4 ns | +57.1 ns | +8.8 ns | +30.6 ns | +27.1 ns |
 
-With a 400 ns memory read (see Timing). At 0 °C and below, `block_operand` is limited by its ALU path rather than by memory.
+With a 400 ns memory read (see Timing).
 
-- Every corner passes setup and hold at 500 ns. The two-pass check fails by 1.8 ns at −25 °C, but it is the pessimistic one: the phase-aware check passes there.
+- Every corner passes setup and hold at 500 ns, in the two-pass check too.
 - Cold is the slow corner: the gates' inverting stages and the latch's `Q` slow down. −25 °C is a margin target rather than an operating point.
-- Hold shrinks as it gets hotter: the phase register from the phase master, both open in phase 0, is +8.8 ns at 125 °C. From the inputs, the smallest margin is 24.7–26.6 ns at every corner. The enable settle margin is `bus_a`'s at every corner (see Glitch check).
+- Hold shrinks as it gets hotter: the phase register from the phase master, both open in phase 0, is +8.8 ns at 125 °C. From the inputs, the smallest margin is 24.7–26.6 ns at every corner. The enable settle and closing margins are both `bus_a`'s at every corner (see Glitch check).
 - The clocks barely move with temperature: `clk_n` rises at 250.2–250.9 ns, and the `clk` slew is 22 ns rising at −25 °C against 17–19 ns elsewhere.
 - Each latch is timed with the upper edge of its `QN` bucket (30, 100 or 300 pF). That is safe for setup; for hold it makes `Q` up to a few ns slower than it is.
 
@@ -260,17 +260,26 @@ With a 400 ns memory read (see Timing). At 0 °C and below, `block_operand` is l
 
 `glitch_phase.py` checks that every latch enable and RS-flop set/clear input stays steady while it matters:
 
-- **Timing:** for each gated enable, the decode in front of its last gate settles before the clock term opens it (`clk_n`, or `clk_2` for `bus_a`). Arrival from every latch with the pass-2 launch times, no case analysis.
+- **Timing**, for every gated enable and every RS set/clear input (tapped with probe ports of their own):
+  - **Opening:** the decode in front of the last gate settles before the clock term opens it (`clk_n`, or `clk_2` for `bus_a`). Arrival from every latch with the pass-2 launch times, no case analysis. An RS input without a clock term (the access-violation flop's set) must settle, and the flop answer (27 ns), before the first `clk_n`-gated enable opens, since the logic check takes a steady set or clear as already acted on in the second half.
+  - **Closing:** the clock term's fall (`clk_n` falls about 8 ns before `clk` rises) must reach the net before the decode can first change for the next phase: the earliest change from the phase register and the first-half latches, which launch when `clk` rises. Otherwise a decode rising early reopens the latch, or sets or clears the flop, for a few ns.
+  - **Clock overlap:** `clk_n` must rise before `clk_2` falls, or `bus_a`'s `clk_n` | `clk_2` dips in mid-phase.
 - **Logic:** the mapped netlist is evaluated per phase for all 65,536 instruction words at once, in a hazard-aware three-valued logic: a net may change if a changing input isn't masked by another input stably at the controlling value, so a reconvergent `a & ~a` counts as a possible glitch, and stable but unknown values never mask. Three windows per phase: the first half (first-half latches transparent), the second half (`clk_n` high; the phase master switching, `inst` open in phase 0, `clk_2` falling), and the phase change itself (static hazards: the same value before and after). Changing sources: latches that may be open, RS flops whose set or clear may change, the phase master, `interrupts`, `bus_d_in` and `clk_2`. Each finding names the instruction words and traces the changing sources back.
 - Like the setup check it assumes no execution from I/O space: in phases 0 and 1 address bit 15 is held at 0. A signal meant to switch (e.g. `l_pc`'s enable at the phase start) is only checked for static hazards.
 
-Result: no findings at any corner, and every gated enable's decode settles 46.6 ns (125 °C) to 54.1 ns (−25 °C) before its clock term, the worst being `bus_a`'s; the `clk_n`-gated enables have 84 ns (−25 °C) or more. The interrupt pins set their sticky flops asynchronously, and the access-violation flop sets the AV interrupt's, by design.
+Result: no findings at any corner.
+
+- **Opening:** every gated enable's decode settles 30.6 ns (125 °C) to 37.3 ns (−25 °C) before its clock term, the worst being `bus_a`'s, which `clk_2` opens through the AO22 at 82 ns (25 °C); the `clk_n`-gated enables have 84 ns (−25 °C) or more. The RS inputs have about 100 ns or more.
+- **Closing:** 23.3 ns (−25 °C) to 27.1 ns (125 °C), `bus_a`'s, then `block_operand`'s 1.5–2 ns behind. The RS clears have 54 ns (25 °C).
+- **Clock overlap:** 51.7 ns (125 °C) to 59.9 ns (−25 °C). The interrupt pins set their sticky flops asynchronously, and the access-violation flop sets the AV interrupt's, by design.
 
 Its first run found three problems, fixed in `rtl/cpu.py` with early-decoded latches (`early()`):
 
 - `bus_a`'s phase decode settled about 9 ns after `clk_2` opened the latch, at every corner: it stayed open a few ns into phases 1 and 3/4.
 - The access-violation RS flop was set by `block_fetch & fetch_req | block_operand & operand_req`, with the requests decoded from the phase register: a decoder glitch at the 1→2, 2→4 or 3→4 change could set it for an instruction without a bus access.
 - A write to the MMU control register in phase 5 changed `mmu_active` while `clk_n` was high. Through `av` it gates `bus_wr` and the register write-backs of the same phase (e.g. `SWAPI $r0, [mem]`), so these could switch mid-window when the access-violation flop was set. `av` now takes the user-mode bit through a first-half latch.
+
+The closing check, added next, found one more, a result of the first fix: with the early-decoded term, `bus_a`'s enable (then an OR2 of the clocks feeding an AND2) closed only 0.2 ns (−25 °C) to 5.7 ns (125 °C) before the term could rise for phase 0 or 2. The clock fall needed 47 ns from the `clk` rise to reach the enable at −25 °C, the early term 41 ns. One AO22 (`ClkGate2`) takes a gate level out of the clock path: the enable closes 21 ns sooner and opens 16 ns sooner.
 
 ## Next steps
 
