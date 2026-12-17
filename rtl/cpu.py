@@ -641,6 +641,7 @@ class Sequencer(Module):
     l_r1_ld =         Output(logic)
     l_inst_ld =       Output(logic)
     inst_load =       Output(logic)
+    phase_fault =     Output(logic)
     l_interrupt_ld =  Output(logic)
 
 
@@ -755,24 +756,28 @@ class Sequencer(Module):
 
         inst_field_d_n = not_gate(self.inst_field_d)
 
-        #phase = Wire(Number(min_val=0,max_val=5))
-        phase = Wire(Unsigned(3))
+        # The phase counter is one-hot: bit k of the phase register is phase k, so no decoder sits between the register
+        # and the logic. At every phase change exactly one bit falls and one rises, so a signal made of terms that
+        # each AND one phase bit (uninverted) with qualifiers steady across the change can't pulse while it should
+        # stay low (a binary count switches up to three bits at once and its decode may pass through other phases).
+        # Master-slave: the master (l_phase_next) loads the next phase while clk_n is high, the register follows it
+        # while clk is high.
+        phase = Wire(Unsigned(6))
         l_phase = HighLatch()
         l_phase_next = HighLatch()
         l_phase.latch_port <<= self.clk
         l_phase_next.latch_port <<= self.clk_n
         l_phase.input_port <<= l_phase_next.output_port
-        l_phase.reset_value_port <<= 1
-        l_phase_next.reset_value_port <<= 2
+        l_phase.reset_value_port <<= 1 << 1          # held in phase 1 during reset, going to phase 2
+        l_phase_next.reset_value_port <<= 1 << 2
         phase <<= l_phase.output_port
-        phase_decoder = Board_OneHotDecode()
-        phase_decoder.input_port <<= phase
-        phase0 = phase_decoder.decode(0)    # Instruction fetch
-        phase1 = phase_decoder.decode(1)    # Doesn't matter, latch is disabled
-        phase2 = phase_decoder.decode(2)    # Data fetch, capture it for write-back
-        phase3 = phase_decoder.decode(3)    # SWAP: l_bus_d into l_alu_result; memory destination: execute into l_alu_result
-        phase4 = phase_decoder.decode(4)    # Execute (SWAP: the register into l_bus_d; memory destination: copy to l_bus_d)
-        phase5 = phase_decoder.decode(5)    # Capture ALU result for result write-back
+        phase0 = phase[0]    # Instruction fetch
+        phase1 = phase[1]    # Doesn't matter, latch is disabled
+        phase2 = phase[2]    # Data fetch, capture it for write-back
+        phase3 = phase[3]    # SWAP: l_bus_d into l_alu_result; memory destination: execute into l_alu_result
+        phase4 = phase[4]    # Execute (SWAP: the register into l_bus_d; memory destination: copy to l_bus_d)
+        phase5 = phase[5]    # Capture ALU result for result write-back
+        phase_0_to_4 = or_gate(phase0, phase1, phase2, phase3, phase4)
 
         self.opb_is_mem_ref <<= self.inst_field_opb[2] != OPB_CLASS_IMM
         opb_is_imm_ref = not_gate(self.opb_is_mem_ref)
@@ -782,20 +787,38 @@ class Sequencer(Module):
         # the ALU is computing from, and the result would race around the loop while the latch is open.
         mem_dest = and_gate(inst_is_not_INST_SWAP, inst_is_not_predicate, self.opb_is_mem_ref, self.inst_field_d)
         # We skip over phase 3 for anything but SWAP and memory destinations
-        skip_phase = Wire(logic)
+        do_phase3 = Wire(logic)
         #####
-        ##### skip_phase can be safely grounded (by a jumper) to make every instruction execute in 6 phases
+        ##### do_phase3 can be safely tied high (by a jumper) to make every instruction execute in 6 phases
         #####
-        skip_phase <<= ~(update_mem | (~phase2))
-        #skip_phase <<= 0
-        phase_increment = concat(skip_phase, ~skip_phase)
-        #phase_increment = Select(inst_is_INST_SWAP | (~phase2), 2, 1)
-        # Here we could introduce wait-states by only changing l_phase_next if no external waitstates are requested.
-        # Something along these lines:
+        do_phase3 <<= update_mem
+        #do_phase3 <<= 1
+        # The ring: 0 -> 1 -> 2 -> (3) -> 4 -> 5 -> 0. It corrects itself: phase 0 follows when none of bits 0-4 is
+        # set (in a valid state, exactly when phase 5 is), so with no bit set the ring restarts at phase 0, and extra
+        # ones shift out through bit 5 without being replaced, within 6 phases.
+        # Here we could introduce wait-states by holding the phase while external waitstates are requested:
         #  wait_state = (self.bus_rd | self.bus_wr) & self.bus_wait
-        #  phase_increment = concat(skip_hase, ~skip_phase) & repeat(~wait_state, 2)
-        #  l_phase_next.input_port <<= and_gate(repeat(~phase5 | wait_state, 3), (phase + phase_increment)[2:0])
-        l_phase_next.input_port <<= and_gate(repeat(~phase5, 3), (phase + phase_increment)[2:0])
+        #  next_k = phase_k & wait_state | (the term below) & ~wait_state
+        l_phase_next.input_port <<= concat(
+            phase4,                                         # 5
+            or_gate(phase3, and_gate(phase2, ~do_phase3)),  # 4
+            and_gate(phase2, do_phase3),                    # 3
+            phase1,                                         # 2
+            phase0,                                         # 1
+            not_gate(phase_0_to_4),                         # 0
+        )
+
+        # A phase counter fault (none or more than one bit set): in a valid state phase 5 is set exactly when none of
+        # bits 0-4 is. No bit set is seen at once; with several, the leading one reaches bit 5 while another is still
+        # in bits 0-4 (except two that merge into phase 4, which heals by itself). The test glitches while the phase
+        # changes, so it is sampled while clk_n is high, into an RS flop that only the CPU reset clears: the fault
+        # stays visible on phase_fault after the ring has corrected itself. During reset the register and the master
+        # hold valid phases, so the flop is never set while it is cleared.
+        phase_bad = or_gate(and_gate(phase5, phase_0_to_4), and_gate(not_gate(phase5), not_gate(phase_0_to_4)))
+        phase_fault_flop = RSFlop()
+        phase_fault_flop.s <<= and_gate(phase_bad, self.clk_n)
+        phase_fault_flop.r <<= self.rst
+        self.phase_fault <<= phase_fault_flop.q
 
         # Early decode: signals decoded from the *next* phase (the phase master, l_phase_next) during the second half of
         # the previous phase, and held in latches that are open while clk is high, i.e. in the first half of the phase
@@ -804,8 +827,7 @@ class Sequencer(Module):
         # instead of rippling (and glitching) through the phase decode after the phase changes. Used for the ALU
         # controls, and for everything that must not glitch while a phase starts: the address latch's phase term
         # (it opens with clk_2, before the phase decode settles) and the MMU's bus requests (they set an RS flop).
-        next_phase_decoder = Board_OneHotDecode()
-        next_phase_decoder.input_port <<= l_phase_next.output_port
+        next_phase = l_phase_next.output_port      # one-hot, like the register: bit k is the next phase being k
 
         update_mem <<= or_gate(
             # Swap always updates mem
@@ -846,12 +868,12 @@ class Sequencer(Module):
 
         # Reads that would be access violations are never started (see Mmu). The blocking signals are latched in the preceding
         # phase, so they are stable when the phase starts and the strobe doesn't glitch.
-        # The requests set the MMU's access-violation RS flop (with the blocking signals), so they are decoded early: a
-        # glitch of the phase decode while the phase changes (e.g. 1 -> 2 passing through 0 or 3) would set it.
+        # The requests set the MMU's access-violation RS flop (with the blocking signals), so they must not glitch while
+        # the phase changes: one phase bit each, ANDed with a qualifier that is steady through the phase.
         # serve_interrupt only changes in the second half of phase 5 (l_interrupt) and in phase 1 (l_intdis_prev), and
-        # opb_is_mem_ref in phase 0 (l_inst), so both are steady while their early latch is open.
-        self.fetch_req <<= (~self.rst) & early(and_gate(next_phase_decoder.decode(0), not_serve_interrupt), self.clk)
-        self.operand_req <<= (~self.rst) & early(and_gate(next_phase_decoder.decode(2), self.opb_is_mem_ref), self.clk)
+        # opb_is_mem_ref in phase 0 (l_inst).
+        self.fetch_req <<= (~self.rst) & and_gate(phase0, not_serve_interrupt)
+        self.operand_req <<= (~self.rst) & and_gate(phase2, self.opb_is_mem_ref)
         # Ungated: it only switches at the start of phases 1 and 5, while the address latch is closed
         self.fetch_side <<= or_gate(phase5, phase0)
         self.bus_rd <<= (~self.rst) & SelectOne(
@@ -865,13 +887,12 @@ class Sequencer(Module):
 
         # The address latch passes the address through to the memory, so it must open early in phases 0 and 2, not only
         # when clk_n rises. clk_2 | clk_n is high from about 70 ns after clk rises until clk_n falls: the latch opens
-        # early and still closes with the others, before the phase changes. The phase term is decoded early: the phase
-        # decode settles after clk_2 rises, which would leave the latch open for a few ns at the start of phases 1 and
-        # 3/4 (or open it while the phase bits change). The clocks are combined in the gate itself (ClkGate2, one AO22):
-        # with an OR of the clocks in front of an AND, the enable closed so late after clk_n fell that the early term,
-        # rising at the next phase start, could reopen it briefly.
-        self.l_bus_a_ld <<= clk_gate2(early(or_gate(next_phase_decoder.decode(0), next_phase_decoder.decode(2)), self.clk),
-                                      self.clk_n, self.clk_2)
+        # early and still closes with the others, before the phase changes. The phase term must settle before clk_2
+        # rises, so it is decoded early, into a latch of its own: from the phase register, phase0 | phase2 settled
+        # after clk_2 rose (those bits drive heavy loads). The clocks are combined in the gate itself (ClkGate2, one
+        # AO22): with an OR of the clocks in front of an AND, the enable closed so late after clk_n fell that the early
+        # term, rising at the next phase start, could reopen it briefly.
+        self.l_bus_a_ld <<= clk_gate2(early(or_gate(next_phase[0], next_phase[2]), self.clk), self.clk_n, self.clk_2)
 
         self.l_bus_d_ld <<= gated(SelectOne(
             phase0, 1,
@@ -1075,7 +1096,7 @@ class Sequencer(Module):
             c_alu_b_select_l_bus_a = and_gate(ex, alu_b_is_imm_ref_for_exec)
             return {k: v for k, v in locals().items() if k.startswith("c_alu_")}
 
-        ctl = alu_controls(*(next_phase_decoder.decode(i) for i in range(6)))
+        ctl = alu_controls(*(next_phase[i] for i in range(6)))
 
         # l_pc_ld: phase 1, and taken branches in phase 5. l_pc loads from l_alu_result in phase 1 (the current
         # instruction's address, computed in phase 0) and, for a taken branch, in phase 5 (the target, computed in phase
@@ -1089,7 +1110,7 @@ class Sequencer(Module):
         # is_branch only depends on the instruction and on exception, which changes in phases 0 and 2 (an access
         # violation) or in the second half of phase 5 (a write to the MMU control or interrupt enable): it is stable
         # from phase 4, when this latch's input settles, to the end of its open first half in phase 5.
-        self.l_pc_ld <<= early(or_gate(next_phase_decoder.decode(1), and_gate(next_phase_decoder.decode(5), is_branch)), self.clk)
+        self.l_pc_ld <<= early(or_gate(next_phase[1], and_gate(next_phase[5], is_branch)), self.clk)
 
         self.alu_cmd_nor <<= early(ctl['c_alu_cmd_nor'], self.clk)
         self.alu_cmd_nand <<= early(ctl['c_alu_cmd_nand'], self.clk)
@@ -1138,7 +1159,7 @@ class Sequencer(Module):
         # Interrupts are disabled out of reset. Without its own reset value this latch only picked up l_intdis' 1 if its
         # enable happened to be open at the instant rst was released.
         l_intdis_prev.reset_value_port <<= 1
-        l_intdis_prev.latch_port <<= early(next_phase_decoder.decode(1), self.clk)
+        l_intdis_prev.latch_port <<= early(next_phase[1], self.clk)
         # The interrupt instruction is an SWAPI, but its INTDIS flip must be suppressed: INTDIS was set in phase 1, and
         # flipping it in phase 5 would start the handler with interrupts enabled (and in user mode).
         int_dis_next <<= (l_intdis_prev.output_port ^ inst_is_INST_SWAP & inst_field_d_n & ~self.user_mode & ~l_int_cycle.output_port) | self.rst
@@ -1445,6 +1466,7 @@ class Cpu(Module):
     bus_a = Output(DataType)
 
     inst_load = Output(logic) # goes high for the cycle where the instruction is fetched. Similar to the M1 cycle of the Z80
+    phase_fault = Output(logic) # the phase counter left its one-hot states (sticky until reset); see Sequencer
 
     def body(self):
         data_path = DataPath()
@@ -1561,6 +1583,7 @@ class Cpu(Module):
         sequencer.inst_field_opa <<= data_path.inst_field_opa
 
         self.inst_load <<= sequencer.inst_load
+        self.phase_fault <<= sequencer.phase_fault
 
 # We don't want to hack in a whole new back-end in Silicon to enable Spice generation.
 # For one, the actual code-gen is rather process-specific and second, this is not a very expandable way of dealing with things
