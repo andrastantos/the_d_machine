@@ -36,7 +36,7 @@ Writes WORKDIR/setup_phase.txt and prints it.
 """
 import sys, os, re, json, subprocess
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from hold_phase import lib_functions, enable_phases, phase_reset_value, STA, FIRST_HALF, EARLY_OPEN
+from hold_phase import lib_functions, enable_phases, phase_reset_value, STA, FIRST_HALF, EARLY_OPEN, PH, init_phase, phase_code, phase_bits
 
 PRED = {0: [5], 1: [0], 2: [1], 3: [2], 4: [3, 2], 5: [4]}
 INF = float("inf")
@@ -76,8 +76,8 @@ def master_polarity(netv, phase_rst):
     """per bit of the phase master (l_phase_next): 1 if its latch stores the bit inverted. Found from which output
     the phase register bit takes, and how that one is stored."""
     pol = {}
-    for bit in range(3):
-        m = latch_pins(netv, f"L_sequencer_l_phase_next_output_port_{bit}")
+    for bit in phase_bits():
+        m = latch_pins(netv, PH["master"][bit])
         d = latch_pins(netv, f"L_sequencer_phase_{bit}")["D"]
         slave_inv = 1 - ((phase_rst >> bit) & 1)
         pol[bit] = slave_inv ^ (1 if d == m.get("QN") else 0)
@@ -100,15 +100,15 @@ def constant_nets(netv, funcs, phase_rst, ph, inst_cells, master=None, mpol=None
     insts = [(t, i, dict(re.findall(r"\.(\w+)\(([^)]*)\)", p_))) for t, i, p_ in re.findall(r"^\s*(\w+) (\S+) \((.*?)\);", netv, re.M)]
     c0, c1, X = DR(0, ALL), DR(ALL, 0), DR(ALL, ALL)
     val = {"1'b0": c0, "1'b1": c1, "clk": c0, "clk_n": c1, "clk_2": c1, "rst": c0}
-    for bit in range(3):
+    for bit in phase_bits():
         if ph is not None:
-            b = ((ph >> bit) & 1) ^ (1 - ((phase_rst >> bit) & 1))
+            b = ((phase_code(ph) >> bit) & 1) ^ (1 - ((phase_rst >> bit) & 1))
             pins = latch_pins(netv, f"L_sequencer_phase_{bit}")
             if "Q" in pins: val[pins["Q"]] = c1 if b else c0
             if "QN" in pins: val[pins["QN"]] = c0 if b else c1
         if master is not None:
-            b = ((master >> bit) & 1) ^ mpol[bit]
-            pins = latch_pins(netv, f"L_sequencer_l_phase_next_output_port_{bit}")
+            b = ((phase_code(master) >> bit) & 1) ^ mpol[bit]
+            pins = latch_pins(netv, PH["master"][bit])
             if "Q" in pins: val[pins["Q"]] = c1 if b else c0
             if "QN" in pins: val[pins["QN"]] = c0 if b else c1
     for n, b in (seed or {}).items():
@@ -142,6 +142,7 @@ def constant_nets(netv, funcs, phase_rst, ph, inst_cells, master=None, mpol=None
 def main():
     lib, wd = sys.argv[1], sys.argv[2]
     netv = open(os.path.join(wd, "cpu_c.v")).read()
+    init_phase(netv)
     sv = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "synth", "build", "Cpu.sv")
     phase_rst = phase_reset_value(sv)
     phases, latch_en = enable_phases(netv, lib_functions(lib), phase_rst)
@@ -174,7 +175,7 @@ def main():
     if SEL in groups:
         names[SEL] = names["clk"] + "s"
     phase_grp = latch_en["L_sequencer_phase_0"]
-    master_grp = latch_en["L_sequencer_l_phase_next_output_port_0"]
+    master_grp = latch_en[PH["master"][0]]
     # A group holding several registers is split into one group per register (same enable): data flowing from one of
     # them through another in the same phase is a flow-through path, not the group reaching itself.
     split_base = {}
@@ -240,7 +241,7 @@ def main():
     m = re.search(r"link_design \S+\n", base)
     base = base[:m.end()] + "\n".join(cut) + "\n" + base[m.end():]
     q_pins = {}
-    for bit in range(3):
+    for bit in phase_bits():
         pins = re.search(rf"LATCH L_sequencer_phase_{bit} \((.*?)\);", netv).group(1)
         q_pins[bit] = [pn for pn in ("Q", "QN") if f".{pn}(" in pins]
     def reports(srcs):
@@ -272,7 +273,7 @@ def main():
     ALL = (1 << W) - 1
     Xv = DR(ALL, ALL)
     unclocked = {c: Xv for c in ("clk", "clk_n", "clk_2", "clk_sel")}   # clock-derived nets never count as fixed
-    master_pins = {b: latch_pins(netv, f"L_sequencer_l_phase_next_output_port_{b}") for b in range(3)}
+    master_pins = {b: latch_pins(netv, PH["master"][b]) for b in phase_bits()}
 
     # Every net's value in every phase, over all instruction words at once (bit w of a value: instruction word w).
     #  vals[k]:  the second half of phase k, everything settled;
@@ -297,7 +298,7 @@ def main():
         # after phase 2 depends on the instruction); its switching is timed separately below
         _, v1, _ = constant_nets(netv, funcs_dr, phase_rst, k, inst_cells, seed=seed)
         mseed, master_v[k] = {}, {}
-        for bit in range(3):
+        for bit in phase_bits():
             d = v1.get(master_pins[bit]["D"])
             if d is None: continue
             master_v[k][bit] = d
@@ -345,7 +346,7 @@ def main():
         for v in (3, 4):
             m = mask
             for bit, d in master_v[2].items():
-                m &= d.one if ((v >> bit) & 1) ^ mpol[bit] else d.zero
+                m &= d.one if ((phase_code(v) >> bit) & 1) ^ mpol[bit] else d.zero
             if m: nxt.add(v)
         pred = {0: [5], 1: [0], 2: [1], 3: [2] if 3 in nxt else [],
                 4: ([3] if 3 in nxt else []) + ([2] if 4 in nxt else []), 5: [4]}
@@ -370,7 +371,7 @@ def main():
     def phase_ca(k):
         ca = []
         for bit, pns in q_pins.items():
-            b = ((k >> bit) & 1) ^ (1 - ((phase_rst >> bit) & 1))
+            b = ((phase_code(k) >> bit) & 1) ^ (1 - ((phase_rst >> bit) & 1))
             for pn in pns:
                 ca.append(f"set_case_analysis {b if pn == 'Q' else 1 - b} [get_pins L_sequencer_phase_{bit}/{pn}]")
         return ca
@@ -384,7 +385,7 @@ def main():
         for bit, d in sorted(master_v[k].items()):
             b = const_in(d, mask)
             if b is None: continue
-            ca += [f"set_case_analysis {vv} [get_pins L_sequencer_l_phase_next_output_port_{bit}/{pn}]"
+            ca += [f"set_case_analysis {vv} [get_pins {PH['master'][bit]}/{pn}]"
                    for pn, vv in (("Q", b), ("QN", 1 - b)) if pn in master_pins[bit]]
         return ca
     # The I/O page decode: the address latch (bus_a) passes the address through in phases 0 and 2, and the on-chip

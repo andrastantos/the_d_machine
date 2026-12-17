@@ -47,7 +47,7 @@ Writes WORKDIR/glitch_phase.txt and prints it.
 """
 import sys, os, re, json, subprocess
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from hold_phase import phase_reset_value, STA
+from hold_phase import phase_reset_value, STA, PH, init_phase, phase_code, phase_bits
 from setup_phase import lib_functions_dr, latch_pins, master_polarity
 
 PRED = {0: [5], 1: [0], 2: [1], 3: [2], 4: [2, 3], 5: [4]}
@@ -69,6 +69,7 @@ class T:
 def main():
     lib, wd = sys.argv[1], sys.argv[2]
     netv = open(os.path.join(wd, "cpu_c.v")).read()
+    init_phase(netv)
     sv = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "synth", "build", "Cpu.sv")
     phase_rst = phase_reset_value(sv)
     mpol = master_polarity(netv, phase_rst)
@@ -86,8 +87,8 @@ def main():
         return pat
     C0, C1, CH, U = T(0, ALL, 0), T(ALL, 0, 0), T(ALL, ALL, ALL), T(ALL, ALL, 0)
     const = lambda b: C1 if b else C0
-    phase_l = {b: f"L_sequencer_phase_{b}" for b in range(3)}
-    master_l = {b: f"L_sequencer_l_phase_next_output_port_{b}" for b in range(3)}
+    phase_l = {b: f"L_sequencer_phase_{b}" for b in phase_bits()}
+    master_l = {b: PH["master"][b] for b in phase_bits()}
     first_half = [i for i, p in latches.items() if p["EN"] in ("clk", "clk_sel") and i not in phase_l.values()]
     fixed = set(phase_l.values()) | set(master_l.values()) | set(inst_cells) | set(first_half)
     dyn = [i for i in latches if i not in fixed]          # latches that are open or closed depending on their enable
@@ -144,14 +145,14 @@ def main():
         p = latches[i]
         if p.get("Q"): src[p["Q"]] = v
         if p.get("QN"): src[p["QN"]] = ~v
-    def phase_bits(src, k, j=None):
-        for b in range(3):
-            stored = ((k >> b) & 1) ^ (1 - ((phase_rst >> b) & 1))
+    def set_phase_bits(src, k, j=None):
+        for b in phase_bits():
+            stored = ((phase_code(k) >> b) & 1) ^ (1 - ((phase_rst >> b) & 1))
             v = const(stored)
-            if j is not None and ((j ^ k) >> b) & 1: v = CH
+            if j is not None and ((phase_code(j) ^ phase_code(k)) >> b) & 1: v = CH
             set_latch(src, phase_l[b], v)
     def master_bits(src, k):
-        for b in range(3): set_latch(src, master_l[b], const(((k >> b) & 1) ^ mpol[b]))
+        for b in phase_bits(): set_latch(src, master_l[b], const(((phase_code(k) >> b) & 1) ^ mpol[b]))
     a15 = next(((i, pn) for i, p in latches.items() for pn in ("Q", "QN") if p.get(pn) == "bus_a[15]"), None)
     def no_io_fetch(k):
         f = {}
@@ -173,7 +174,7 @@ def main():
         rs = {i: U for i in rsl}
         mst = None
         if master_k is not None:
-            mst = {b: const(((master_k >> b) & 1) ^ mpol[b]) for b in range(3)}
+            mst = {b: const(((phase_code(master_k) >> b) & 1) ^ mpol[b]) for b in phase_bits()}
         for _ in range(30):
             src = dict(base)
             for i, v in lat.items(): set_latch(src, i, v)
@@ -197,13 +198,13 @@ def main():
             nm = None
             if mst is not None:
                 nm = {}
-                for b in range(3):
+                for b in phase_bits():
                     d = val.get(latches[master_l[b]]["D"], U)
-                    kb = ((master_k >> b) & 1) ^ mpol[b]
+                    kb = ((phase_code(master_k) >> b) & 1) ^ mpol[b]
                     differ = (d.zero if kb else d.one) | d.chg
                     nm[b] = T(ALL if kb else differ, differ if kb else ALL, differ | mst[b].chg)
             same = all(nl[i].key() == lat[i].key() for i in dyn) and all(nr[i].key() == rs[i].key() for i in rsl) and \
-                   (mst is None or all(nm[b].key() == mst[b].key() for b in range(3)))
+                   (mst is None or all(nm[b].key() == mst[b].key() for b in phase_bits()))
             lat, rs, mst = nl, nr, nm
             if same: break
         return val, lat, rs
@@ -216,6 +217,9 @@ def main():
             watch.setdefault(p["EN"], f"enable of {grp}")
     for i, p in rsl.items():
         watch.setdefault(p["S"], f"set of {i}"); watch.setdefault(p["R"], f"clear of {i}")
+    # the bus strobes: outside the CPU they may write or have side effects on any pulse, without a clock gate
+    for n in ("bus_rd", "bus_wr"):
+        if re.search(rf"^\s*output\s+{n}\s*;", netv, re.M): watch.setdefault(n, f"bus strobe {n}")
     gated_by = {}                                        # the clock term on each enable's last gate
     for n in watch:
         g = drv.get(n)
@@ -271,22 +275,22 @@ def main():
                              sorted(sources(val, n, w))))
     for k in range(6):
         src = dict(base_clk["W1"], **async_in)
-        phase_bits(src, k); master_bits(src, k); inst_bits(src, False)
+        set_phase_bits(src, k); master_bits(src, k); inst_bits(src, False)
         val, _, _ = window(src, transparent=first_half, force=no_io_fetch(k))
         res_w1[k] = val
         sel_d[k] = {i: val.get(latches[i]["D"], U) for i in first_half}
     for k in [0, 1, 2, 3, 4, 5]:
         src = dict(base_clk["W2"], **async_in)
-        phase_bits(src, k); inst_bits(src, k == 0)
+        set_phase_bits(src, k); inst_bits(src, k == 0)
         for i in first_half: set_latch(src, i, T(sel_d[k][i].one, sel_d[k][i].zero, 0))
         val, _, _ = window(src, master_k=k, force=no_io_fetch(k))
         res_w2[k] = val
         if k == 2:                                       # the words that go on to phase 3
             m = ALL
-            for b in range(3):
+            for b in phase_bits():
                 d = val.get(latches[master_l[b]]["D"], U)
                 d = d if mpol[b] == 0 else ~d
-                m &= d.one if (3 >> b) & 1 else d.zero
+                m &= d.one if (phase_code(3) >> b) & 1 else d.zero
             valid[3] = m
     for k in range(6):
         check("W1", k, res_w1[k], valid[k])
@@ -296,7 +300,7 @@ def main():
     for k in range(6):
         for j in PRED[k]:
             src = dict(base_clk["W0"], **async_in)
-            phase_bits(src, k, j); master_bits(src, k); inst_bits(src, False)
+            set_phase_bits(src, k, j); master_bits(src, k); inst_bits(src, False)
             old = {i: T(sel_d[j][i].one, sel_d[j][i].zero, 0) for i in first_half}
             val, _, _ = window(src, transparent=first_half, old=old, force=no_io_fetch(k))
             mask = valid[k] & valid[j]

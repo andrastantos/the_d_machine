@@ -56,6 +56,22 @@ def eval3(code, names, vals):
             return X
     return int(seen.pop())
 
+# The phase counter: binary (3 bits, phase k stored as k) or one-hot (6 bits, phase k as 1 << k). init_phase() reads
+# it from the netlist: the register is L_sequencer_phase_<bit>, its master the latch whose output feeds each bit's D.
+PH = {"nb": 3, "master": {}}
+def init_phase(netv):
+    lat = {i: dict(re.findall(r"\.(\w+)\(([^)]*)\)", p)) for i, p in re.findall(r"^\s*LATCH\w* (\S+) \((.*?)\);", netv, re.M)}
+    regs = {int(m.group(1)): i for i in lat for m in [re.match(r"L_sequencer_phase_(\d+)$", i)] if m}
+    assert sorted(regs) in (list(range(3)), list(range(6))), regs
+    PH["nb"] = len(regs)
+    for b, r in regs.items():
+        d = lat[r]["D"]
+        PH["master"][b] = next(i for i, p in lat.items() if d in (p.get("Q"), p.get("QN")) and i != r)
+def phase_code(k):
+    return k if PH["nb"] == 3 else 1 << k
+def phase_bits():
+    return range(PH["nb"])
+
 def phase_reset_value(sv):
     """The phase register's reset value from the RTL. Latches only have a set pin, so the mapping stores a bit that
     resets to 0 inverted (its latch is set by rst)."""
@@ -72,12 +88,12 @@ def enable_phases(netv, funcs, phase_rst):
         m = re.match(r"L_sequencer_phase_(\d+)$", inst)
         if m:
             phase_q[int(m.group(1))] = (pins.get("Q"), pins.get("QN"))
-    assert sorted(phase_q) == [0, 1, 2], phase_q
+    assert sorted(phase_q) == list(phase_bits()), phase_q
     pins_of = {inst: pins for typ, inst, pins in insts if typ == "LATCH"}
     # the phase master (l_phase_next): how each bit is stored, from which output the phase register takes
     mpol = {}
-    for bit in range(3):
-        m = pins_of[f"L_sequencer_l_phase_next_output_port_{bit}"]
+    for bit in phase_bits():
+        m = pins_of[PH["master"][bit]]
         d = pins_of[f"L_sequencer_phase_{bit}"]["D"]
         mpol[bit] = (1 - ((phase_rst >> bit) & 1)) ^ (1 if d == m.get("QN") else 0)
     # first-half latches (on clk or clk_sel) other than the phase register: open from the start of phase k, with the
@@ -112,12 +128,12 @@ def enable_phases(netv, funcs, phase_rst):
         else:                           # first half: latches on clk (directly or through a buffer)
             val = {"1'b0": 0, "1'b1": 1, "clk": 1, "clk_sel": 1, "clk_n": 0, "clk_2": 0, "rst": 0}
         for bit, (q, qn) in phase_q.items():
-            b = ((ph >> bit) & 1) ^ (1 - ((phase_rst >> bit) & 1))     # stored inverted if it resets to 0
+            b = ((phase_code(ph) >> bit) & 1) ^ (1 - ((phase_rst >> bit) & 1))     # stored inverted if it resets to 0
             if q: val[q] = b
             if qn: val[qn] = 1 - b
         pre = dict(val, clk=1, clk_sel=1, clk_n=0, clk_2=0)
-        for bit in range(3):
-            setq(pre, pins_of[f"L_sequencer_l_phase_next_output_port_{bit}"], ((ph >> bit) & 1) ^ mpol[bit])
+        for bit in phase_bits():
+            setq(pre, pins_of[PH["master"][bit]], ((phase_code(ph) >> bit) & 1) ^ mpol[bit])
         g = settle(pre)
         for inst in sel:
             setq(val, pins_of[inst], g(pins_of[inst]["D"]))
@@ -144,6 +160,7 @@ EARLY_OPEN = {}                         # enable net -> phases from whose start 
 def main():
     lib, wd = sys.argv[1], sys.argv[2]
     netv = open(os.path.join(wd, "cpu_c.v")).read()
+    init_phase(netv)
     funcs = lib_functions(lib)
     sv = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "synth", "build", "Cpu.sv")
     phases, latch_en = enable_phases(netv, funcs, phase_reset_value(sv))
@@ -199,22 +216,22 @@ def main():
     # First-half latches, per phase a source opens in: during the first half of phase p the phase master holds p, so
     # with it held at p, paths that the phase decode blocks drop out (an early-decoded control whose input only depends
     # on a source in other phases). Not for the master itself as the source: it changes in the second half.
-    master_grp = latch_en["L_sequencer_l_phase_next_output_port_0"]
-    master_pins = {b: dict(re.findall(r"\.(\w+)\(([^)]*)\)", re.search(rf"LATCH L_sequencer_l_phase_next_output_port_{b} \((.*?)\);",
-                                                                       netv).group(1))) for b in range(3)}
+    master_grp = latch_en[PH["master"][0]]
+    master_pins = {b: dict(re.findall(r"\.(\w+)\(([^)]*)\)", re.search(rf"LATCH {PH['master'][b]} \((.*?)\);",
+                                                                       netv).group(1))) for b in phase_bits()}
     phase_rst = phase_reset_value(sv)
     mpol = {}
-    for bit in range(3):
+    for bit in phase_bits():
         d = dict(re.findall(r"\.(\w+)\(([^)]*)\)", re.search(rf"LATCH L_sequencer_phase_{bit} \((.*?)\);", netv).group(1)))["D"]
         mpol[bit] = (1 - ((phase_rst >> bit) & 1)) ^ (1 if d == master_pins[bit].get("QN") else 0)
     fh_arr = {}
     for p in range(6):
         ca, rep_ = [], ""
-        for bit in range(3):
-            b = ((p >> bit) & 1) ^ mpol[bit]
+        for bit in phase_bits():
+            b = ((phase_code(p) >> bit) & 1) ^ mpol[bit]
             for pn, v in (("Q", b), ("QN", 1 - b)):
                 if pn in master_pins[bit]:
-                    ca.append(f"set_case_analysis {v} [get_pins L_sequencer_l_phase_next_output_port_{bit}/{pn}]")
+                    ca.append(f"set_case_analysis {v} [get_pins {PH['master'][bit]}/{pn}]")
         for dst in groups:
             if dst not in FIRST_HALF: continue
             for s_ in groups:
