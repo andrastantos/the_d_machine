@@ -63,7 +63,8 @@ for step in $steps; do
                CHAR_TEMP=$t $0 sta > /dev/null
                echo "$t C: setup $(grep -o 'Worst phase-aware setup slack: [-0-9.]* ns' $d/setup_phase.txt | grep -o '[-0-9.]* ns'),"\
                     "hold $(grep -o 'Worst phase-aware hold slack: [-0-9.]* ns' $d/hold_phase.txt | grep -o '[-0-9.]* ns'),"\
-                    "enable settle $(grep -o 'Worst decode settle margin: [-0-9.]* ns' $d/glitch_phase.txt | grep -o '[-0-9.]* ns')  ($d)"
+                    "enable settle $(grep -o 'Worst decode settle margin: [-0-9.]* ns' $d/glitch_phase.txt | grep -o '[-0-9.]* ns'),"\
+                    "closing $(grep -o 'worst closing margin: [-0-9.]* ns' $d/glitch_phase.txt | grep -o '[-0-9.]* ns')  ($d)"
              done ;;
     *) echo "unknown step $step"; exit 1 ;;
   esac

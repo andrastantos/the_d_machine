@@ -6,10 +6,17 @@ usage: glitch_phase.py LIB WORKDIR      (after sta_run.py; reads the phase regis
 
 A latch enable is glitch-free if, while the clock term that opens it is high, nothing it depends on changes. Two parts:
 
-1. Timing. Everything launched at the start of a phase (the phase register, the first-half latches, every latch
-   closing at the phase change) must have reached the enable before its clock term opens it: clk_n for the gated
-   enables, clk_2 for bus_a (decode & (clk_n | clk_2)). Arrival from OpenSTA with the pass-2 clocks (sta_run.py),
-   from every latch (no case analysis: pessimistic), against the earliest opening through the clock (pass 1).
+1. Timing, for the gated enables and the RS set/clear inputs (tapped with ports of their own):
+   - opening: everything launched at the start of a phase (the phase register, the first-half latches, every latch
+     closing at the phase change) must have reached the net before its clock term opens it: clk_n, or clk_2 for
+     bus_a (decode & (clk_n | clk_2)). Arrival from OpenSTA with the pass-2 clocks (sta_run.py), from every latch (no
+     case analysis: pessimistic), against the earliest opening through the clock (pass 1). An RS input without a
+     clock term must have settled, and the flop answered, before the first gated enable opens: the logic check
+     takes a steady set or clear as already acted on in the second half;
+   - closing: the clock term's fall (clk_n falls just before clk rises) must have reached the net before the decode
+     can change for the next phase (the earliest change from the phase register and the first-half latches, which
+     launch when clk rises): otherwise a decode rising early opens the latch, or sets or clears the flop, briefly;
+   - the clk_n | clk_2 overlap: clk_n must rise before clk_2 falls, or bus_a's enable dips in mid-phase.
 
 2. Logic. In each phase and window, the mapped netlist is evaluated in a hazard-aware three-valued logic, for every
    instruction word at once (bit w of a value: instruction word w). A net is "changing" if it can change during the
@@ -302,37 +309,121 @@ def main():
                     w = lowest(c)
                     hazards.append((j, k, n, what, bits(c), w, (a.one >> w) & 1, sorted(sources(val, n, w))))
 
-    # timing: decode settled before the clock term opens the enable
+    # timing. The enables (probe ports from post.py) and the RS set/clear inputs (tapped here with ports of their
+    # own) are timed in two runs on a copy of the probe netlist:
+    #  - pass-2 clocks (every latch launches when it closes): the latest change of the decode in a phase;
+    #  - pass-1 clocks (the real clock waveforms; the phase register and the first-half latches launch when clk rises):
+    #    when the clock term opens and closes each net, and the earliest change of the decode after clk rises.
     probes = json.load(open(os.path.join(wd, "en_probes.json")))
     lat = json.load(open(os.path.join(wd, "en_latency.json")))
-    p2 = open(os.path.join(wd, "pass2.tcl")).read()
-    p2 = re.sub(r"(read_verilog \S*)cpu_c\.v", r"\1cpu_c_probe.v", p2[:p2.index('puts "WORST"')])
-    tim = {}
-    pl = [p for p in probes if p in lat and "settle" in lat[p]]
-    t = p2 + "".join(f'puts "P {p}"\nreport_checks -from [all_registers] -to [get_ports {p}] -path_delay max -format end -digits 2\n'
-                     for p in pl)
-    fn = os.path.join(wd, "glitch_timing.tcl")
-    open(fn, "w").write(t + "exit\n")
-    out = subprocess.run([STA, "-no_init", "-exit", fn], capture_output=True, text=True).stdout
-    for blk in out.split("\nP ")[1:]:
-        head, body = blk.split("\n", 1)
-        m = re.search(r"^\S+ \(output\)\s+([-\d.]+)\s+([-\d.]+)", body, re.M)
-        if m: tim[head.strip()] = float(m.group(2))
     net2probe = {(f"n{b}" if isinstance(b, int) else b): p for p, b in probes.items()}
+    pv = open(os.path.join(wd, "cpu_c_probe.v")).read()
+    in_ports = set(re.findall(r"^\s*input\s+(?:\[[^\]]*\]\s+)?(\w+)\s*;", pv, re.M))
+    rs_nets = []
+    for i, p in rsl.items():
+        for pin in ("S", "R"):
+            n = p[pin]
+            if n.split("[")[0] not in in_ports and n not in rs_nets and n not in net2probe: rs_nets.append(n)
+    ren = {n: f"rs_probe_{k}" for k, n in enumerate(rs_nets)}
+    for n, q in ren.items():
+        pv = re.sub(rf"(?<![\w\[]){re.escape(n)}(?![\w\[])", q, pv)
+    pv = pv.replace(");", ", " + ", ".join(ren.values()) + ");", 1) if ren else pv
+    pv = re.sub(r"^(\s*output\s)", "".join(f"  output {q};\n" for q in ren.values()) + r"\1", pv, count=1, flags=re.M)
+    gv = os.path.join(wd, "glitch_probe.v")
+    open(gv, "w").write(pv)
+    port_of = dict(net2probe, **ren)                     # net -> port
+    def stawith(tcl, verilog):
+        t = re.sub(r"read_verilog \S+", f"read_verilog {verilog}", tcl, count=1)
+        for n, q in ren.items():
+            t = re.sub(rf"(?<![\w\[]){re.escape(n)}(?![\w\[])", q, t)
+        return t
+    def run_sta(t, name):
+        fn = os.path.join(wd, name)
+        open(fn, "w").write(t + "exit\n")
+        return subprocess.run([STA, "-no_init", "-exit", fn], capture_output=True, text=True).stdout
+    def parse(out, tag):
+        """report blocks start with a line '@@<tag> <key>'; a block without a path gives no entry"""
+        r = {}
+        for blk in out.split("\n@@")[1:]:
+            head, body = (blk.split("\n", 1) + [""])[:2]
+            if not head.startswith(tag + " "): continue
+            m = re.search(r"^\S+ \(output\)\s+([-\d.]+)\s+([-\d.]+)", body, re.M)
+            if m: r[head[len(tag) + 1:].strip()] = float(m.group(2))
+        return r
+    # the nets to time: gated enables (pass 1 found a clock closing them) and every RS input that isn't a pin
+    checked = [(probes[p] if not isinstance(probes[p], int) else f"n{probes[p]}", p) for p in probes
+               if p in lat and "settle" in lat[p]]
+    checked += [(n, ren[n]) for n in rs_nets]
+    p2 = open(os.path.join(wd, "pass2.tcl")).read()
+    p2 = stawith(p2[:p2.index('puts "WORST"')], gv)
+    settle = parse(run_sta(p2 + "".join(f'puts "\\n@@P {q}"\nreport_checks -from [all_registers] -to [get_ports {q}] '
+                                        f'-path_delay max -format end -digits 2\n' for n, q in checked),
+                           "glitch_timing.tcl"), "P")
+    p1 = open(os.path.join(wd, "pass1.tcl")).read()
+    p1 = stawith(p1[:p1.index('puts "PROBE')], gv)
+    launch = " ".join(list(phase_l.values()) + first_half)
+    t = p1
+    for n, q in checked:
+        for c in ("clk_n", "clk_2"):
+            t += (f'puts "\\n@@O {q}:{c}"\nreport_checks -from [get_ports {c}] -rise_to [get_ports {q}] -path_delay min -format end -digits 2\n'
+                  f'puts "\\n@@C {q}:{c}"\nreport_checks -from [get_ports {c}] -fall_to [get_ports {q}] -path_delay max -format end -digits 2\n')
+        t += f'puts "\\n@@E {q}"\nreport_checks -from [get_cells {{{launch}}}] -rise_to [get_ports {q}] -path_delay min -format end -digits 2\n'
+    out = run_sta(t, "glitch_timing1.tcl")
+    opens, closes, early_d = parse(out, "O"), parse(out, "C"), parse(out, "E")
+    P = float(re.search(r"create_clock -name clk -period ([\d.]+)", p1).group(1))
+    wave = {c: [float(x) for x in re.search(rf"create_clock -name {c} -period [\d.]+ -waveform {{([\d.]+) ([\d.]+)}}", p1).groups()]
+            for c in ("clk", "clk_n", "clk_2") if re.search(rf"create_clock -name {c} ", p1)}
+    # the RS flop's own response (set or clear at 15 ns slew, up to 100 pF)
+    rtxt = open(lib).read()
+    rcell = rtxt[rtxt.index("cell (RSL)"):]
+    rcell = rcell[:rcell.find("\n  cell (", 10) if rcell.find("\n  cell (", 10) > 0 else len(rcell)]
+    rs_delay = 0.0
+    for pin in ("S", "R"):
+        m = re.search(rf'related_pin : "{pin}";.*?values \(\s*"[^"]*",\s*\\\s*"([^"]*)"', rcell, re.S)
+        if m: rs_delay = max(rs_delay, max(float(x) for x in m.group(1).split(",")[:4]))
+    # the first enable that clk_n opens (bus_a opens earlier, with clk_2: the logic check takes RS flops as changing
+    # in the first half anyway)
+    gated_open = min((lat[p]["rise_min"] for p in lat if "settle" in lat[p] and lat[p].get("rise_min", 0) > wave["clk_n"][0]),
+                     default=wave["clk_n"][0])
 
     # report
     name_of = lambda n: watch.get(n, n)
     o = ["Glitch check of the latch enables and RS-flop set/clear inputs (see glitch_phase.py).", "",
-         "Timing: the decode must have settled before the clock term opens the enable (pass-2 launch times, no case analysis)",
-         f"  {'enable':<14s} {'what':<48s} {'settles':>8s} {'opens':>8s} {'margin':>8s}"]
-    worst_t = None
-    for p in pl:
-        n = probes[p]; n = f"n{n}" if isinstance(n, int) else n
-        s_all = max(tim.get(p, float("-inf")), lat[p]["settle"])
-        m = lat[p]["rise_min"] - s_all
-        worst_t = m if worst_t is None else min(worst_t, m)
-        o.append(f"  {p:<14s} {name_of(n)[:48]:<48s} {s_all:8.1f} {lat[p]['rise_min']:8.1f} {m:8.1f}" + ("   VIOLATION" if m < 0 else ""))
+         "Timing, opening: the decode must have settled before the clock term opens the net (pass-2 launch times, no case",
+         "analysis). An RS input without a clock term must have settled, and the flop answered "
+         f"({rs_delay:.1f} ns), before the first gated enable opens ({gated_open:.1f} ns).",
+         f"  {'net':<14s} {'what':<48s} {'settles':>8s} {'opens':>8s} {'margin':>8s}"]
+    worst_t, worst_c = None, None
+    rows_c = []
+    for n, q in checked:
+        op = min([opens[f"{q}:{c}"] for c in ("clk_n", "clk_2") if f"{q}:{c}" in opens], default=None)
+        st = settle.get(q, float("-inf"))
+        if q in lat: st, op = max(st, lat[q]["settle"]), lat[q]["rise_min"]
+        if op is None:                                   # an RS input without a clock term
+            m, opl = gated_open - st - rs_delay, gated_open
+        else:
+            m, opl = op - st, op
+        if st == float("-inf"):                         # nothing timed reaches it (an RS flop's output)
+            o.append(f"  {q:<14s} {name_of(n)[:48]:<48s} {'-':>8s} {opl:8.1f} {'-':>8s}   (driven by an RS flop only)")
+        else:
+            worst_t = m if worst_t is None else min(worst_t, m)
+            o.append(f"  {q:<14s} {name_of(n)[:48]:<48s} {st:8.1f} {opl:8.1f} {m:8.1f}" + ("   VIOLATION" if m < 0 else ""))
+        cl = max([closes[f"{q}:{c}"] - P for c in ("clk_n", "clk_2") if f"{q}:{c}" in closes], default=None)
+        if op is not None and cl is not None and q in early_d:
+            mc = early_d[q] - cl
+            worst_c = mc if worst_c is None else min(worst_c, mc)
+            rows_c.append(f"  {q:<14s} {name_of(n)[:48]:<48s} {cl:8.1f} {early_d[q]:8.1f} {mc:8.1f}" + ("   VIOLATION" if mc < 0 else ""))
     o.append("")
+    o.append("Timing, closing: the clock term must have closed the net (its fall, after the clk rise that starts the next phase)")
+    o.append("before the decode can change for that phase (earliest rise, from the phase register and the first-half latches)")
+    o.append(f"  {'net':<14s} {'what':<48s} {'closed':>8s} {'decode':>8s} {'margin':>8s}")
+    o += rows_c or ["  none"]
+    o.append("")
+    if "clk_2" in wave and "clk_n" in wave:
+        ov = wave["clk_2"][1] - wave["clk_n"][0]
+        o.append(f"Clock overlap (clk_n | clk_2, bus_a): clk_n rises at {wave['clk_n'][0]:.1f} ns, clk_2 falls at {wave['clk_2'][1]:.1f} ns: "
+                 f"overlap {ov:.1f} ns" + ("   VIOLATION" if ov <= 0 else ""))
+        o.append("")
     o.append("Logic: enables and RS inputs that may change while their window is open")
     o.append("  (W1 first half, W2 second half; words: how many instruction words, e.g. one of them)")
     if not findings: o.append("  none")
@@ -360,7 +451,8 @@ def main():
                  f"changing sources: {', '.join(srcs[:8])}{' ...' if len(srcs) > 8 else ''}")
     o.append("")
     nlog = sum(1 for (what, n, gb, srcs) in grp if not by_design(n, srcs))
-    o.append(f"Worst decode settle margin: {worst_t:.1f} ns; {nlog} logic findings (plus asynchronous inputs by design), {len(hazards)} static hazards")
+    o.append(f"Worst decode settle margin: {worst_t:.1f} ns; worst closing margin: {worst_c:.1f} ns; "
+             f"{nlog} logic findings (plus asynchronous inputs by design), {len(hazards)} static hazards")
     txt = "\n".join(o) + "\n"
     open(os.path.join(wd, "glitch_phase.txt"), "w").write(txt)
     print(txt, end="")
