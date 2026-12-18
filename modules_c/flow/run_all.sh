@@ -1,7 +1,7 @@
 #!/bin/bash
 # Option-C board flow: KiCad boards -> SPICE characterization -> Liberty -> Yosys/ABC mapping -> OpenSTA.
 #
-#   run_all.sh [step ...]      steps: boards extract char clock lib synth sta corners   (default: extract lib synth sta)
+#   run_all.sh [step ...]      steps: boards extract char clock lib synth sta corners gatesim   (default: extract lib synth sta)
 #
 # Temperature: CHAR_TEMP=C (default 25) selects the corner for char, clock, lib and sta. 25 C uses lib/ and
 # build/synth/; any other temperature keeps its own lib/<C>C/ (char.json, clock_gen.json, tdm_c.lib) and times a copy of
@@ -20,6 +20,9 @@
 #            (period from lib/clock_gen.json; PERIOD=ns overrides it)
 #   corners  sta at every temperature in CORNERS (default "0 70"), building a corner's library first only if
 #            lib/<C>C/tdm_c.lib is missing; one summary line per corner, reports in build/synth_<C>C/
+#   gatesim  gate-level simulation of the mapped netlist with SDF delays from the CHAR_TEMP library, the rtl/ test
+#            programs compared with the RTL model (gatesim.py; TESTS="..." picks some, TYP/INIT/SEED/BUS/RST_AT
+#            vary it) -> build/gatesim/ (25 C) or build/gatesim_<C>C/
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 mc=$(dirname "$here")
@@ -67,6 +70,8 @@ for step in $steps; do
                     "closing $(grep -o 'worst closing margin: [-0-9.]* ns' $d/glitch_phase.txt | grep -o '[-0-9.]* ns'),"\
                     "RS out $(grep -o 'worst RS output margin: [-0-9.]* ns' $d/glitch_phase.txt | grep -o '[-0-9.]* ns')  ($d)"
              done ;;
+    gatesim) if [ "$temp" = 25 ]; then g=$mc/build/gatesim; else g=$mc/build/gatesim_${temp}C; fi
+             python3 $here/gatesim.py $lib/tdm_c.lib $build/synth $g $TESTS | sed -n '/^Gate-level/,$p' ;;
     *) echo "unknown step $step"; exit 1 ;;
   esac
 done

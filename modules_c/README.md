@@ -89,7 +89,7 @@ Latch setup is 13 ns for a rising D and 8 ns for a falling D; hold is negative (
 
 ## Flow (`flow/`)
 
-`flow/run_all.sh [boards] [extract] [char] [clock] [lib] [synth] [sta] [corners]` runs the steps. The default is `extract lib synth sta`; `char` takes about 20 minutes on one core, `clock` about 20 seconds.
+`flow/run_all.sh [boards] [extract] [char] [clock] [lib] [synth] [sta] [corners] [gatesim]` runs the steps. The default is `extract lib synth sta`; `char` takes about 20 minutes on one core, `clock` about 20 seconds.
 
 `CHAR_TEMP=C` runs `char`, `clock`, `lib` and `sta` at another temperature: the library goes to `lib/<C>C/`, and `sta` times a copy of the 25 °C mapping in `build/synth_<C>C/`. Synthesis always maps with the 25 °C library. `CORNERS="-25 0 25 70 125" flow/run_all.sh corners` times every corner (about a minute each once the libraries exist; a missing library is built first) and prints one line per corner.
 
@@ -110,6 +110,7 @@ Latch setup is 13 ns for a rising D and 8 ns for a falling D; hold is negative (
 8. **`sta_run.py`** and **`sta_report.py`** run OpenSTA in two passes. Each latch is first swapped (`replace_cell`) to the `LATCH` variant for its `QN` load, recorded in `latch_qn.json`. `clk`, `clk_n` and `clk_2` take their edges and slews from `lib/clock_gen.json`, at the load each net puts on the generator; `CLK_PHASE`, `CLK_N_PHASE` and `CLK_2_PHASE` pick the outputs (default `sys_clk1_ef`, `sys_clk5_ef`, `sys_clk2_ef`; `clk_sel` takes `sys_clk1_ef`). Clock nets on the same output (`clk` and `clk_sel`) load it together. `PERIOD=ns` overrides the period.
 9. **`hold_phase.py`** repeats the hold check knowing in which phases each latch is enabled (see Hold).
 10. **`setup_phase.py`** does the same for setup (see Phase-aware setup), and **`glitch_phase.py`** checks that the latch enables and RS-flop inputs can't glitch, and times the opening and closing of each against its decode (see Glitch check).
+11. **`gatesim.py`** simulates the mapped netlist with SDF delays (`libverilog.py` makes the cell models, `tb_gate.v` is the testbench) and compares it with the RTL model (see Gate-level simulation).
 
 Results are written to `build/`.
 
@@ -296,9 +297,40 @@ It also found `bus_wr` changing in phase 1: `av` took `~intdis`, which loads at 
 
 That left `bus_rd` changing in the first half of phases 0 and 2, when the AV flag sets. That was a false positive: the flag only sets when the phase's own access is blocked, and then `~block_fetch` or `~block_operand` already holds the strobe low, but the check can't relate the two (the MMU's block latches are unknown to it). The strobes now take `bus_av`, the AV flag as it was at the end of the previous phase (through a pair of latches open on `clk_n`, then `clk`), so their `av` only changes at a phase start and the check proves them clean; only an earlier phase's AV must cancel an access. The flag clears in the second half of phase 1 or 5 and reaches the latch pair about 72 ns after `clk_n` rises (−25 °C), with about 170 ns to spare. Everything else keeps the live `av`.
 
+## Gate-level simulation (`build/gatesim/gatesim.txt`)
+
+`flow/run_all.sh gatesim` runs the `rtl/` test programs on the mapped netlist with Icarus Verilog and compares them with the RTL model (`rtl/tb_cpu.py`, `rtl/tb_fetch_av.py`). The programs are `tb_cpu`, `av1`–`av4`, `memdest`, `intpend`, `istat` and `av_noclear`. Each instruction fetch and memory write must match: same phase, address and data. So must the exit code, and the testbench must report no bus warnings. About 15 s per program, plus the RTL run the first time.
+
+- **Cell models:** `libverilog.py` writes one Verilog module per cell from `lib/tdm_c.lib`: the `function` of each output, the latch transparent while EN is high with S as its set, and the RS flop with set winning.
+  - An X on a latch's enable, or on a set or clear, makes the state X, unless it can't change.
+  - Each timing arc becomes a specify path.
+  - The library times the latch as a flop clocked by EN, so it has no D → Q arc: the model adds one, and the SDF gives it the instance's EN → Q delay, a stand-in until D → Q is characterized.
+- **Delays:** OpenSTA writes the SDF with pass 1's clocks and input slews, the `QN`-load latch variants and the set/clear arcs. One delay per arc and edge, at the actual load and input slew; wires add nothing, as in STA. `gatesim.py` rewrites it for Icarus: full `(min:typ:max)` triples, no edge qualifiers, no timing checks, and the D → Q paths. Icarus keeps one path when a net drives two inputs of one cell (`nand_en` and `cout_1_n` on the odd slices, `bus_a`'s `ClkGate2`), so the other pin's delay applies there; the run ignores those messages.
+- **Testbench (`tb_gate.v`):**
+  - Clocks: the pass-1 edges (`clk` 0–245 ns, `clk_2` 66–307 ns, `clk_n` 250–493 ns), with `clk_sel` = `clk`.
+  - Memory, as in `tb_cpu.py`: destructive reads, I/O-page reads give 0xffff, and the termination port ends the run.
+  - Read timing: the word appears 400 ns after the phase start, or at once if that has passed. Before then, after `bus_rd` falls (zero hold) and after any address change, the data bus carries random garbage, a new value at every change; it is 0xffff when there's no read. Garbage that reaches an address or a register shows up as a trace difference.
+  - Bus warnings: `bus_rd` and `bus_wr` high together, an X strobe, a read from an X address, an address change during a write, a write to a word that wasn't read first, and `phase_fault` setting.
+- **Storage bits without a reset** (the interrupt controller's sticky flops and enable latch, the data registers) start at a random value, like real power-up. Before the first `clk` rise an X on a latch control changes nothing: it is only the gates settling from their constant inputs.
+- **Options** (environment variables):
+  - `TYP=min` uses the min delays.
+  - `INIT=0|1|x` sets the power-up state, and `SEED=n` reseeds the random one.
+  - `BUS=x` drives X instead of garbage.
+  - `RST_AT=ns` sets when reset is released (default 100 ns into the phase).
+  - `TESTS="…"` picks programs.
+
+Results at 25 °C: all nine programs pass. They also pass with min delays, power-up all 0, all 1 or three random seeds, and with X on the bus instead of garbage, so no X leaks from the bus into anything the programs use.
+
+The simulation found one thing the static checks can't see, because `rst` is a false path there: **when reset may be released**. Bit 0 of the forced reset instruction (`SWAP $pc, [0]`) is `~rst`. `inst`'s `clk_n`-gated enable closes about 21 ns after `clk` rises, so a release at the `clk` rise, as `tb_cpu.py` does, reaches `inst` 8.5 ns into the phase. That is while `inst` is still open, so the reset instruction reads its vector from address 1. Releasing it in the second half breaks the start too: the CPU writes to address 0 before reading it. `tb_cpu` passes for releases from 20 to 240 ns after the `clk` rise and fails at 0, 10 and 245–495 ns. The reset generator must release `rst` in the first half of a phase, at least 20 ns after `clk` rises and settled before `clk_n` rises.
+
+The simulation adds to the static checks; it doesn't replace them. It times only the paths the programs exercise, with one set of delays. Like any Verilog path delay, it swallows pulses shorter than the delay, which the emitter-follower gates may pass, so `glitch_phase.py` stays the check for hazards.
+
 ## Next steps
 
 - Wire `phase_fault` on the board: an LED, and perhaps a trigger for the reset generator.
+- The reset generator: release `rst` in the first half of a phase, 20–240 ns after `clk` rises (see Gate-level simulation). Synchronize it to the clock generator, e.g. release on `clk_2`'s rise.
+- Characterize the latch's D → Q delay; the gate-level simulation uses EN → Q for it.
+- Run the gate-level simulation at the other corners and on larger programs (the newlib test suite on the ISA simulator's binaries).
 - Recognize nets that keep their value across a phase change for each instruction word, to remove the `bus_a` pessimism.
 - Memory timing from the address: the 400 ns read time counts from the phase start, not from when the physical address reaches the memory, and applies in every phase.
 - Decide the transistor budget for `latch8` and the slice boards.
