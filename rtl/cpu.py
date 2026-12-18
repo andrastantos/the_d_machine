@@ -1286,6 +1286,8 @@ class Mmu(Module):
 
     interrupt = Output(logic)
     av = Output(logic)
+    # av for the bus strobes: from the AV flag as it was at the end of the previous phase (see below)
+    bus_av = Output(logic)
 
     bus_d = Input(DataType)
     bus_wr = Input(logic)
@@ -1392,7 +1394,21 @@ class Mmu(Module):
         # write-back short). The latch takes the interrupt enable the fetch uses instead (fetch_int_en: l_intdis and
         # l_int_cycle, which change in the second half of phases 5 and 0). It equals int_en from phase 1 to 5; in phase 0
         # after an SWAPI it is the new one, like the fetch's MMU check.
-        self.av <<= and_gate(av_sticky_bit.q, early(and_gate(mmu_user_mode, self.fetch_int_en), self.clk))
+        mmu_en_early = early(and_gate(mmu_user_mode, self.fetch_int_en), self.clk)
+        self.av <<= and_gate(av_sticky_bit.q, mmu_en_early)
+        # The bus strobes have no clock gate, so their av must not change inside a phase. The AV flag sets in the first
+        # half of phases 0 and 2, when that phase's access is blocked: then the strobe is already off (~block_fetch,
+        # ~block_operand), and only a flag set in an earlier phase must cancel the access. So the strobes take the flag
+        # through a master-slave pair (open while clk_n, then clk, is high): its value at the end of the previous phase,
+        # which changes only at the start of a phase. The flag only clears in the second half of phase 1 or 5 (a write
+        # to the MMU control register), well before the master closes.
+        l_av_prev_m = HighLatch()
+        l_av_prev_m.latch_port <<= self.clk_n
+        l_av_prev_m.input_port <<= av_sticky_bit.q
+        l_av_prev = HighLatch()
+        l_av_prev.latch_port <<= self.clk
+        l_av_prev.input_port <<= l_av_prev_m.output_port
+        self.bus_av <<= and_gate(l_av_prev.output_port, mmu_en_early)
         self.user_mode <<= mmu_active
 
 
@@ -1494,8 +1510,8 @@ class Cpu(Module):
         # An access violation cancels the bus cycles of the offending instruction. This must
         # include the internal I/O registers too, otherwise user code could write the MMU or
         # interrupt controller registers through an access that faults.
-        gated_bus_wr = and_gate(sequencer.bus_wr, not_gate(mmu.av))
-        gated_bus_rd = and_gate(sequencer.bus_rd, not_gate(mmu.av))
+        gated_bus_wr = and_gate(sequencer.bus_wr, not_gate(mmu.bus_av))
+        gated_bus_rd = and_gate(sequencer.bus_rd, not_gate(mmu.bus_av))
 
         int_ctrl.bus_d_in <<= self.bus_d_out
         int_ctrl.bus_wr <<= and_gate(int_ctrl_sel, gated_bus_wr)
