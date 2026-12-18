@@ -297,7 +297,9 @@ That left `bus_rd` changing in the first half of phases 0 and 2, when the AV fla
 ## Next steps
 
 - Wire `phase_fault` on the board: an LED, and perhaps a trigger for the reset generator.
-
 - Recognize nets that keep their value across a phase change for each instruction word, to remove the `bus_a` pessimism.
 - Memory timing from the address: the 400 ns read time counts from the phase start, not from when the physical address reaches the memory, and applies in every phase.
 - Decide the transistor budget for `latch8` and the slice boards.
+- Time the paths through the RS flops: pass 2 disables them and pass 1 disconnects their inputs, so no check covers e.g. the AV flag's clear into `bus_av`'s latch pair (measured by hand: about 72 ns after `clk_n` rises at −25 °C, about 170 ns to spare). OpenSTA times them with its preset/clear arcs enabled (`sta_preset_clear_arcs_enabled`).
+- Decide how the CPU boots (ROM or the I/O-space kludge). The setup and glitch checks assume it never fetches from the I/O page (address bit 15 held at 0 in phases 0 and 1).
+- `bus_rd`'s address: in phases 0 and 2 the read strobe rises before the address latch opens, so the memory briefly sees the previous address with the read active. Re-check when the memory interface is designed.
