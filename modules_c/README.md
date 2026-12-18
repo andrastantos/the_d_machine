@@ -196,10 +196,11 @@ Memory: a read takes up to 400 ns. Read data (`bus_d_in`) arrives at the latest 
 
 - Pass 1 measures when each enable falls. Every `clk_n`-gated enable closes 15.5 ns after `clk` rises; `bus_a`'s (gated by `clk_n` | `clk_2`) at 17.0 ns. For the gated enables, it also checks that the decode settles before the clock term opens the enable (`clk_n`, or `clk_2` for `bus_a`); a path from a first-half latch only changes the decode, as the clock term is low then. The smallest margin is 42 ns (`bus_a`), the others 148 ns or more (from the phase register and first-half latches; the glitch check below includes every latch).
 - Pass 2 applies those closing times as clock source latency.
+- Paths from `inst`, which loads in phase 0 and holds the instruction for the rest of it, get as many periods as the phase-aware checks count. For each latch group, `sta_run.py` finds the first of its phases in which the group's D depends on `inst`, with the phase register held at that phase (the constant-net analysis of `setup_phase.py`). It counts the phases from the end of phase 0, taking phase 3 as skipped: 1, 2, 3, 3, 4 for phases 1–5. That becomes a multicycle setup with hold unchanged; a group whose D never depends on `inst` gets a setup false path. `skip` gets 3 periods (it depends on `inst` only in phase 4, not in its other phase, 1); `alu_result` 3; `bus_a` and `bus_d_out` 2; `block_operand` 1; `r0`, `r1`, `sp`, `pc` and the I/O registers load from the ALU result or the data latches, so they get a false path. `sta_summary.txt` lists them. These constraints come after `puts "WORST"` in `pass2.tcl`, so the phase-aware checks, which reuse the script up to there, don't see them.
 
-Every latch-to-latch path gets exactly one period, with no time borrowing. That is both pessimistic and blind to paths through latches that are open in the same phase. The phase-aware checks below cover both.
+Apart from the paths from `inst`, every latch-to-latch path gets exactly one period, with no time borrowing. That is both pessimistic and blind to paths through latches that are open in the same phase. The phase-aware checks below cover both.
 
-Result: worst slack **+18.7 ns** (`skip`, minimum period 481 ns), from `inst` through the ALU's carry chain: pass 2 times it as if `inst` loaded one phase before `skip`, not four (the phase-aware check gives `skip` +34.6 ns, from its real source). Whether ABC's mapping produces this path changes from run to run; it moves the two-pass result by about 16 ns. Then follow `inst` (+59 ns, from memory), `bus_a` (+72 ns), `bus_d_out` (+75 ns) and `block_operand` and `block_fetch` (+84 ns).
+Result: worst slack **+34.6 ns** (`skip`, minimum period 465 ns). Then follow `inst` (+59 ns, from memory), `bus_d_out` (+75 ns), `block_operand` (+84 ns), `bus_a` (+87 ns) and `block_fetch` (+100 ns). Before the `inst` multicycles, some ABC mappings put `skip` at +18.7 ns here, through a path from `inst` that pass 2 timed with one period instead of three.
 
 ### Phase-aware setup (`build/synth/setup_phase.txt`)
 
@@ -247,15 +248,15 @@ The 25 °C mapping, timed with each corner's library and clocks (`flow/run_all.s
 
 | Corner | Setup (phase-aware) | Two-pass | `block_operand` (from memory) | `block_fetch` | `inst` from memory | Hold | Enable settle margin | Enable closing margin |
 |---|---|---|---|---|---|---|---|---|
-| −25 °C | **+14.8 ns** (`skip`) | −1.8 ns | +23.5 ns | +50.3 ns | +57.3 ns | +15.6 ns | +37.1 ns | +17.9 ns |
-| 0 °C | +27.0 ns (`skip`) | +10.8 ns | +40.1 ns | +74.9 ns | +58.0 ns | +13.9 ns | +36.0 ns | +18.5 ns |
-| 25 °C | +34.6 ns (`skip`) | +18.7 ns | +48.8 ns | +88.8 ns | +58.6 ns | +12.7 ns | +34.9 ns | +18.8 ns |
-| 70 °C | +39.6 ns (`skip`) | +24.0 ns | +54.1 ns | +93.7 ns | +59.3 ns | +11.7 ns | +33.2 ns | +19.3 ns |
-| 125 °C | +38.0 ns (`skip`) | +21.7 ns | +48.8 ns | +82.4 ns | +58.6 ns | +10.2 ns | +30.6 ns | +20.9 ns |
+| −25 °C | **+14.8 ns** (`skip`) | +14.7 ns | +23.5 ns | +50.3 ns | +57.3 ns | +15.6 ns | +37.1 ns | +17.9 ns |
+| 0 °C | +27.0 ns (`skip`) | +27.0 ns | +40.1 ns | +74.9 ns | +58.0 ns | +13.9 ns | +36.0 ns | +18.5 ns |
+| 25 °C | +34.6 ns (`skip`) | +34.6 ns | +48.8 ns | +88.8 ns | +58.6 ns | +12.7 ns | +34.9 ns | +18.8 ns |
+| 70 °C | +39.6 ns (`skip`) | +39.6 ns | +54.1 ns | +93.7 ns | +59.3 ns | +11.7 ns | +33.2 ns | +19.3 ns |
+| 125 °C | +38.0 ns (`skip`) | +38.0 ns | +48.8 ns | +82.4 ns | +58.6 ns | +10.2 ns | +30.6 ns | +20.9 ns |
 
 With a 400 ns memory read (see Timing).
 
-- Every corner passes setup and hold at 500 ns. The two-pass check fails by 1.8 ns at −25 °C on the `inst` → `skip` path above, which it times with one phase instead of four; the phase-aware check passes there.
+- Every corner passes setup and hold at 500 ns, in the two-pass check too.
 - Cold is the slow corner: the gates' inverting stages and the latch's `Q` slow down. −25 °C is a margin target rather than an operating point.
 - Hold shrinks as it gets hotter: the phase register from the phase master, both open in phase 0, is +10.2 ns at 125 °C. From the inputs, the smallest margin is 23.2–25.2 ns at every corner. The enable settle margin is `bus_a`'s at every corner, the closing margin `block_operand`'s (see Glitch check).
 - The clocks barely move with temperature: `clk_n` rises at 250.2–250.9 ns, and the `clk` slew is 22 ns rising at −25 °C against 17–19 ns elsewhere.

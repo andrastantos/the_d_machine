@@ -22,6 +22,10 @@ Pass 1: clocks clk and clk_n on their ports (propagated). Report when every latc
 Pass 2: one ideal clock per enable net, on its LATCH EN pins, rising at the pass-1 closing time (max).
         A latch counts as capturing and launching at that edge (see libgen.py). Inputs arrive and outputs
         are required at the clk rising edge (virtual clock vclk). rst and interrupts are asynchronous.
+        Paths from the instruction register (inst, loaded in phase 0 and held for the instruction) get as many
+        periods as the phase-aware checks count (multicycle; hold unchanged): to each latch group, the phases from
+        the end of phase 0 to the first of the group's phases in which its D depends on inst, with the phase
+        register held at that phase (phase 3 skipped: 1, 2, 3, 3, 4 for phases 1-5, 5 for the next phase 0).
 """
 import sys, os, re, json, subprocess
 
@@ -242,6 +246,62 @@ net = open(os.path.join(wd, "cpu_c.v")).read()
 groups = {}
 for inst, en in re.findall(r"^\s*LATCH (\S+) \(.*?\.EN\(([^)]+)\)", net, re.M):
     groups.setdefault(en, []).append(inst)
+
+def inst_multicycles():
+    """set_multicycle_path lines for the paths from the instruction register (see the docstring), and a summary"""
+    from hold_phase import enable_phases, phase_reset_value, init_phase, lib_functions, FIRST_HALF
+    from setup_phase import constant_nets, lib_functions_dr
+    sv = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "synth", "build", "Cpu.sv")
+    if not os.path.exists(sv): return [], []
+    init_phase(net)
+    phase_rst = phase_reset_value(sv)
+    phases, latch_en = enable_phases(net, lib_functions(lib), phase_rst)
+    inst_cells = sorted((i for i in latch_en if re.match(r"L_data_path_inst_\d+$", i)), key=lambda i: int(i.rsplit("_", 1)[1]))
+    if not inst_cells: return [], []
+    inst_en = latch_en[inst_cells[0]]
+    funcs_dr = lib_functions_dr(lib)
+    cells = [(t_, dict(re.findall(r"\.(\w+)\(([^)]*)\)", p_))) for t_, i_, p_ in re.findall(r"^\s*(\w+) (\S+) \((.*?)\);", net, re.M)]
+    fanout = {}                                  # net -> [(cell type, pins)] of the combinational cells it feeds
+    for t_, pins in cells:
+        if t_ not in funcs_dr: continue
+        for pn, n in pins.items():
+            if pn not in funcs_dr[t_]: fanout.setdefault(n, []).append((t_, pins))
+    starts = set()
+    for i in inst_cells:
+        pins = dict(re.findall(r"\.(\w+)\(([^)]*)\)", re.search(rf"LATCH\w* {i} \((.*?)\);", net).group(1)))
+        starts |= {pins[q] for q in ("Q", "QN") if q in pins}
+    reach = {}
+    for k in range(6):                           # nets that depend on inst in phase k (second half)
+        const, _, _ = constant_nets(net, funcs_dr, phase_rst, k, inst_cells)
+        seen, todo = set(starts), list(starts)
+        while todo:
+            n = todo.pop()
+            for t_, pins in fanout.get(n, []):
+                for out in funcs_dr[t_]:
+                    o = pins.get(out)
+                    if o and o not in seen and o not in const:
+                        seen.add(o); todo.append(o)
+        reach[k] = seen
+    dist = {1: 1, 2: 2, 3: 3, 4: 3, 5: 4, 0: 5}
+    lines, summary = [], []
+    frm = "[get_cells {" + " ".join(inst_cells) + "}]"
+    for en, insts in sorted(groups.items()):
+        if en == inst_en or en in FIRST_HALF_CLOCKS or en == "clk_n" or not phases.get(en): continue
+        d_nets = {re.search(rf"LATCH\w* {re.escape(i)} \(.*?\.D\(([^)]*)\)", net, re.S).group(1): i for i in insts}
+        ks = [k for k in sorted(phases[en]) if any(d in reach[k] for d in d_nets)]
+        to = "[get_pins {" + " ".join(i + "/D" for i in insts) + "}]"
+        name = re.sub(r"_\d+$", "", sorted(insts)[0])
+        if not ks:
+            lines.append(f"set_false_path -setup -from {frm} -to {to}")
+            summary.append(f"  {name:40s} phases {sorted(phases[en])}: never depends on inst (setup false path)")
+            continue
+        n = min(dist[k] for k in ks)
+        if n > 1:
+            lines += [f"set_multicycle_path -setup {n} -from {frm} -to {to}",
+                      f"set_multicycle_path -hold {n - 1} -from {frm} -to {to}"]
+        summary.append(f"  {name:40s} phases {sorted(phases[en])}, depends on inst in {ks}: {n} period{'s' if n > 1 else ''}")
+    return lines, summary
+mc_lines, mc_summary = inst_multicycles()
 bit2probe = {(b if isinstance(b, str) else f"n{b}"): p for p, b in probes.items()}
 clkinfo = []
 t = [f"read_liberty {lib}", f"read_verilog {wd}/cpu_c.v", "link_design Cpu"] + replace + [
@@ -265,11 +325,15 @@ t += [f"set_input_delay 0 -clock vclk [delete_from_list [all_inputs] [get_ports 
       f"set_input_delay -max {MEM_READ} -clock vclk [get_ports bus_d_in*]",       # memory read time; min stays 0
       "set_output_delay 0 -clock vclk [all_outputs]",
       "set_false_path -from [get_ports {rst interrupts*}]",
-      'puts "WORST"', "report_checks -path_delay max -fields {fanout cap slew} -digits 1",
+      'puts "WORST"'] + mc_lines + [         # after WORST: the phase-aware checks reuse the script up to there
+      "report_checks -path_delay max -fields {fanout cap slew} -digits 1",
       'puts "ENDPOINTS"', "report_checks -path_delay max -group_path_count 400 -endpoint_path_count 1 -format end -digits 1",
       'puts "HOLD"', "report_checks -path_delay min -group_path_count 400 -endpoint_path_count 1 -format end -digits 1",
       'puts "TNS"', "report_tns", "report_wns",
       'puts "SLEW"', "report_check_types -max_slew -max_capacitance -violators"]
 out = run("\n".join(t), "pass2")
 json.dump(clkinfo, open(os.path.join(wd, "clocks.json"), "w"), indent=1)
+if mc_summary:
+    print("pass 2: paths from inst get the periods the phase-aware checks count (multicycle setup, hold unchanged):")
+    print("\n".join(mc_summary))
 print(out[out.find("WORST"):][:200000])
