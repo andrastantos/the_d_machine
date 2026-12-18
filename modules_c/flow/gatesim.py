@@ -11,7 +11,16 @@ Usage: gatesim.py <lib> <synth dir> <out dir> [test ...]
      (tb_gate.v); the fetches and writes, with the phase each happens in, must match.
 
 Environment: TYP=max|min (delays), INIT=rand|0|1|x (power-up state of the storage bits), SEED (for rand),
-BUS=rand|x (the data bus while no valid word is on it), RST_AT (ns into the phase that reset is released in).
+BUS=rand|x (the data bus while no valid word is on it).
+
+Reset: the testbench's rst is CPU_RST at the clock board, released RST_AT ns after clk rises (default 85: the
+synchronizer releases it 76-89 ns after sys_clk1, and clk rises 1-6 ns after sys_clk1). Each load on the CPU's rst
+then releases after a delay of its own, the backplane's: a latch8 board (the latches on rst grouped by enable, 8 to a
+board) shares one, every gate input and the phase_fault flop has its own. RST_SKEW=lo:hi gives the range (default
+14:96, so the loads release 99-181 ns after clk, as flow/rst_backplane.py finds with the loads spread out);
+RST_SPREAD=rand (default: uniform in the range, seeded by RST_SEED, default SEED), min or max (every load at that
+end), or none (one rst, no delays). RST_SKEW_GATE=lo:hi gives the gate inputs and the phase_fault flop a range of
+their own (default RST_SKEW's). The delays are listed in <out dir>/rst_release.txt.
 
 Tests: tb_cpu, av1..av4, memdest, intpend, istat, av_noclear (sources in ../rtl). Default: all.
 Results in <out dir>/gatesim.txt; per test: <test>.rtl.log, <test>.gate.log.
@@ -26,7 +35,11 @@ OSS = "/opt/asic_tools/oss-cad-suite/bin"
 TYP = os.environ.get("TYP", "max")
 INIT = os.environ.get("INIT", "rand")          # power-up state of the storage bits: rand, 0, 1 or x
 SEED = int(os.environ.get("SEED", "1"))
-RST_AT = float(os.environ.get("RST_AT", "100"))  # ns into the phase that reset is released in (see tb_gate.v)
+RST_AT = float(os.environ.get("RST_AT", "85"))   # ns after clk rises that CPU_RST is released, at the clock board
+RST_SKEW = [float(x) for x in os.environ.get("RST_SKEW", "14:96").split(":")]   # each load's further delay, ns
+RST_SPREAD = os.environ.get("RST_SPREAD", "rand")   # rand, min, max or none
+RST_SEED = int(os.environ.get("RST_SEED", str(SEED)))
+RST_SKEW_GATE = [float(x) for x in os.environ.get("RST_SKEW_GATE", "%g:%g" % tuple(RST_SKEW)).split(":")]  # the gate loads' range
 BUS = os.environ.get("BUS", "rand")            # data bus while not valid: rand (garbage, 0xffff when idle) or x
 
 AV = {"av1": "--defsym EXPECT_PC=0x1201", "av2": "--defsym EXPECT_PC=0x1103 --defsym DATA_AV=1",
@@ -120,10 +133,47 @@ def sdf(lib, synth, out):
     for inst, cell in re.findall(r"^replace_cell (\S+) (\S+)$", "\n".join(tcl), re.M):
         v, n = re.subn(rf"^(\s*)\w+ {re.escape(inst)} \(", rf"\1{cell} {inst} (", v, count=1, flags=re.M)
         assert n == 1, inst
+    v = rst_delays(v, out)
     open(f"{out}/cpu_sim.v", "w").write(v)
     for inst, conns in re.findall(r"^\s*\w+ (\S+) \((.*?)\);", v, re.M | re.S):
         nets = re.findall(r"\.(\w+)\(([^)]*)\)", conns)
         SHARED[inst] = {p for p, n in nets if sum(1 for _, x in nets if x == n) > 1}
+
+def rst_delays(v, out):
+    """Give each load on rst its own copy, released after the backplane delay of its board (see the docstring)."""
+    if RST_SPREAD == "none":
+        return v
+    loads = re.findall(r"^\s*(\w+) (\S+) \(([^;]*?\(rst\)[^;]*?)\);", v, re.M | re.S)
+    groups = {}
+    for cell, inst, conns in loads:
+        en = re.search(r"\.EN\(([^)]*)\)", conns) if cell.startswith("LATCH") else None
+        groups.setdefault(f"latch EN {en.group(1)}" if en else f"{cell} {inst}", []).append(inst)
+    boards = []
+    for key in sorted(groups):
+        members = sorted(groups[key])
+        boards += [(key, members[i:i + 8]) for i in range(0, len(members), 8)]
+    import random
+    rnd = random.Random(RST_SEED)
+    def pick(key):
+        lo, hi = RST_SKEW if key.startswith("latch") else RST_SKEW_GATE
+        return {"min": lo, "max": hi}[RST_SPREAD] if RST_SPREAD in ("min", "max") else round(rnd.uniform(lo, hi), 1)
+    delay = [pick(key) for key, _ in boards]
+    which = {inst: k for k, (_, members) in enumerate(boards) for inst in members}
+    def conn(m):
+        k = which[m.group(2)]
+        return re.sub(r"\(rst\)", f"(rst_b{k})", m.group(0))
+    v = re.sub(r"^(\s*)\w+ (\S+) \([^;]*?\(rst\)[^;]*?\);", conn, v, flags=re.M | re.S)
+    decl = "".join(f"  wire rst_b{k};\n  assign #(0, {d}) rst_b{k} = rst;\n" for k, d in enumerate(delay))
+    v, n = re.subn(r"^(\s*input rst;\n)", lambda m: m.group(1) + decl, v, count=1, flags=re.M)
+    assert n == 1 and "(rst)" not in v
+    rel = [RST_AT + d for d in delay]
+    open(f"{out}/rst_release.txt", "w").write(
+        f"rst at the clock board released {RST_AT:g} ns after clk; each load's release, ns after clk:\n" +
+        "".join(f"{RST_AT + d:6.1f}  {key}: {' '.join(m)}\n" for (key, m), d in zip(boards, delay)))
+    RST_INFO[:] = [len(boards), min(rel), max(rel)]
+    return v
+
+RST_INFO = []
 
 def shared(line):
     """an SDF 'Unable to match ModPath' for an input whose net also drives another pin of the instance"""
@@ -150,7 +200,10 @@ def main():
             f" -Ptb.RST_AT={RST_AT}")
     sh(f"iverilog -gspecify -s tb {defs} -DGATESIM_INIT=tb.init_bit\\(0\\) -DGATESIM_SETTLED=tb.settled -o {out}/tb_gate.vvp {HERE}/tb_gate.v {out}/cells.v {out}/cpu_sim.v", env=env)
     res = [f"Gate-level simulation: {os.path.basename(lib)}, delays {TYP}, power-up state {INIT}"
-           + (f" (seed {SEED})" if INIT == "rand" else "") + f", invalid bus {BUS}, reset released {RST_AT:g} ns into the phase, netlist {synth}/cpu_c.v", ""]
+           + (f" (seed {SEED})" if INIT == "rand" else "") + f", invalid bus {BUS}, netlist {synth}/cpu_c.v",
+           f"Reset: CPU_RST released {RST_AT:g} ns after clk" + (f"; {RST_INFO[0]} loads release {RST_INFO[1]:g}-{RST_INFO[2]:g} ns after clk"
+           f" (RST_SKEW {RST_SKEW[0]:g}:{RST_SKEW[1]:g}" + (f", gates {RST_SKEW_GATE[0]:g}:{RST_SKEW_GATE[1]:g}" if RST_SKEW_GATE != RST_SKEW else "") + f", {RST_SPREAD}" + (f", seed {RST_SEED}" if RST_SPREAD == "rand" else "") + ")"
+           if RST_INFO else ", to every load at once"), ""]
     ok = True
     for t in tests:
         hexf, binf = image(t, out)

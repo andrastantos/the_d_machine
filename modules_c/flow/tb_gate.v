@@ -44,8 +44,9 @@ module tb;
   // reset is released RST_AT ns into phase RST_PHASES. Not at the clk rise (the RTL testbench's choice): bit 0 of
   // the forced reset instruction is ~rst, and inst's clk_n-gated enable closes some 20 ns after clk rises, so inst
   // would take the bit as 1 and the reset instruction would read address 1. In the first half of the phase the
-  // gated enables are closed.
-  parameter real RST_AT = 100.0;
+  // gated enables are closed. rst here is CPU_RST at the clock board: gatesim.py gives each load on the CPU's rst
+  // its own further (backplane) delay.
+  parameter real RST_AT = 85.0;
 
   reg clk = 0, clk_n = 0, clk_2 = 0, rst = 1;
   reg settled = 0;                 // cells.v (GATESIM_SETTLED): X on the storage controls counts from here

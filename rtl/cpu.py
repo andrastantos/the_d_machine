@@ -845,7 +845,7 @@ class Sequencer(Module):
             not_gate(self.exception) # If there's an exception, we prevent register updates. NOTE: this assumes exceptions auto-clear once the handler is entered.
         )
 
-        l_int_cycle.input_port <<= (~self.rst) & SelectOne(
+        l_int_cycle.input_port <<= SelectOne(
             phase0, self.serve_interrupt,
             phase1, 0,
             phase2, 0,
@@ -854,10 +854,19 @@ class Sequencer(Module):
             phase5, 0,
         )
         l_int_cycle.latch_port <<= gated(phase0) # Captured at the fetch, held for the whole instruction
+        # 1 out of reset: reset holds the CPU in phase 1, and this keeps that phase's write-back strobe off (see bus_wr).
+        # The latch next loads in phase 0, so the 1 lasts until the first fetch.
+        l_int_cycle.reset_value_port <<= 1
 
         not_serve_interrupt = not_gate(self.serve_interrupt)
 
-        self.bus_wr <<= (~self.rst) & SelectOne(
+        # The bus strobes and requests aren't gated with rst: on the backplane each board leaves reset at its own time,
+        # and a strobe gate released before the latches it reads would act on a partly reset state. The reset state
+        # keeps them off by itself instead: the phase register holds phase 1 (no read, no request) and l_int_cycle's 1
+        # blocks phase 1's write-back. On release the register moves to phase 2 and the reset instruction's operand read
+        # starts. The rst left on gates (the instruction latch's reset instruction and enable, int_dis_next, the
+        # phase_fault clear) only acts in the second half of a phase, by when every board has left reset.
+        self.bus_wr <<= SelectOne(
             phase0, 0,
             phase1, ~l_int_cycle.output_port & ~self.block_fetch,     # No write-back of a read that wasn't done
             phase2, 0,
@@ -872,11 +881,11 @@ class Sequencer(Module):
         # the phase changes: one phase bit each, ANDed with a qualifier that is steady through the phase.
         # serve_interrupt only changes in the second half of phase 5 (l_interrupt) and in phase 1 (l_intdis_prev), and
         # opb_is_mem_ref in phase 0 (l_inst).
-        self.fetch_req <<= (~self.rst) & and_gate(phase0, not_serve_interrupt)
-        self.operand_req <<= (~self.rst) & and_gate(phase2, self.opb_is_mem_ref)
+        self.fetch_req <<= and_gate(phase0, not_serve_interrupt)
+        self.operand_req <<= and_gate(phase2, self.opb_is_mem_ref)
         # Ungated: it only switches at the start of phases 1 and 5, while the address latch is closed
         self.fetch_side <<= or_gate(phase5, phase0)
-        self.bus_rd <<= (~self.rst) & SelectOne(
+        self.bus_rd <<= SelectOne(
             phase0, not_serve_interrupt & ~self.block_fetch,
             phase1, 0,
             phase2, self.opb_is_mem_ref & ~self.block_operand,
