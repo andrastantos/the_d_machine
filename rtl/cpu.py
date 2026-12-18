@@ -816,7 +816,7 @@ class Sequencer(Module):
         # hold valid phases, so the flop is never set while it is cleared.
         phase_bad = or_gate(and_gate(phase5, phase_0_to_4), and_gate(not_gate(phase5), not_gate(phase_0_to_4)))
         phase_fault_flop = RSFlop()
-        phase_fault_flop.s <<= and_gate(phase_bad, self.clk_n)
+        phase_fault_flop.s <<= gated(phase_bad)         # clk_n on the last gate, like the latch enables
         phase_fault_flop.r <<= self.rst
         self.phase_fault <<= phase_fault_flop.q
 
@@ -1385,10 +1385,14 @@ class Mmu(Module):
         # This is also what cancels the rest of the faulting instruction (bus cycles, register and skip updates), for every
         # phase and every operand type. That matters for faulting instruction fetches, where the 'instruction' that
         # executes is whatever happened to be on the bus. It stays asserted until the handler is entered and disables interrupts.
-        # A write to the MMU control register (in the second half of phase 5) changes mmu_user_mode while clk_n is high.
-        # av gates the bus write and the register write-backs of that same phase, so it takes the user-mode bit through a
-        # latch open in the first half of the phase (clk high): av only changes at the start of a phase.
-        self.av <<= and_gate(av_sticky_bit.q, early(mmu_user_mode, self.clk), self.int_en)
+        # av gates the bus strobes and the register write-backs, so it must only change at the start of a phase: it takes
+        # the MMU's enable through a latch open in the first half of the phase (clk high). A write to the MMU control
+        # register changes mmu_user_mode in the second half of phase 5, and INTDIS changes at the start of phase 1 (after
+        # the phase has started: with the AV flag left set by a handler returning to user mode, it cut the phase-1
+        # write-back short). The latch takes the interrupt enable the fetch uses instead (fetch_int_en: l_intdis and
+        # l_int_cycle, which change in the second half of phases 5 and 0). It equals int_en from phase 1 to 5; in phase 0
+        # after an SWAPI it is the new one, like the fetch's MMU check.
+        self.av <<= and_gate(av_sticky_bit.q, early(and_gate(mmu_user_mode, self.fetch_int_en), self.clk))
         self.user_mode <<= mmu_active
 
 
