@@ -117,19 +117,19 @@ Results are written to `build/`.
 
 | Board | Count |
 |---|---|
-| AOI 3×2 (130 gates + 10 RS flops = 140 gates) | 28 |
-| 2-input gate (148 gates) | 15 |
-| 8-bit latch (193 bits in 18 enable/set groups) | 29 |
+| AOI 3×2 (132 gates + 10 RS flops = 142 gates) | 29 |
+| 2-input gate (144 gates) | 15 |
+| 8-bit latch (195 bits in 18 enable/set groups) | 29 |
 | 3→8 decoder | 7 |
 | ALU slice, even / odd | 8 / 8 |
 | MMU adder (`add4`) / limit compare (`cmp7`) | 2 / 1 |
 | 5-way mux (`mux5x4`) | 4 |
-| **Total** | **102** |
+| **Total** | **103** |
 
-The count moves by a few boards from run to run, as ABC maps the logic differently. Most of the 29 latch boards are partly empty: 8 enable/set groups hold 1–8 bits. 36 inverters remain:
+The count moves by a few boards from run to run, as ABC maps the logic differently. Most of the 29 latch boards are partly empty: 8 enable/set groups hold 1–8 bits. 37 inverters remain:
 
 - 17 on input ports;
-- 8 on `RSL.Q`;
+- 9 on `RSL.Q`;
 - 11 on decoder outputs.
 
 ## Clock (`lib/clock_gen.json`)
@@ -199,7 +199,7 @@ Memory: a read takes up to 400 ns. Read data (`bus_d_in`) arrives at the latest 
 
 Every latch-to-latch path gets exactly one period, with no time borrowing. That is both pessimistic and blind to paths through latches that are open in the same phase. The phase-aware checks below cover both.
 
-Result: worst slack **+34.6 ns** (`skip`, minimum period 465 ns). Then follow `inst` (+59 ns, from memory), `bus_d_out` (+75 ns), `bus_a` (+87 ns) and `block_operand` and `block_fetch` (+100 ns). Since `bus_a`'s enable closes sooner, its latch launches sooner in pass 2, and the paths through it gain about 16 ns.
+Result: worst slack **+18.7 ns** (`skip`, minimum period 481 ns), from `inst` through the ALU's carry chain: pass 2 times it as if `inst` loaded one phase before `skip`, not four (the phase-aware check gives `skip` +34.6 ns, from its real source). Whether ABC's mapping produces this path changes from run to run; it moves the two-pass result by about 16 ns. Then follow `inst` (+59 ns, from memory), `bus_a` (+72 ns), `bus_d_out` (+75 ns) and `block_operand` and `block_fetch` (+84 ns).
 
 ### Phase-aware setup (`build/synth/setup_phase.txt`)
 
@@ -247,15 +247,15 @@ The 25 °C mapping, timed with each corner's library and clocks (`flow/run_all.s
 
 | Corner | Setup (phase-aware) | Two-pass | `block_operand` (from memory) | `block_fetch` | `inst` from memory | Hold | Enable settle margin | Enable closing margin |
 |---|---|---|---|---|---|---|---|---|
-| −25 °C | **+14.8 ns** (`skip`) | +14.7 ns | +23.5 ns | +50.3 ns | +57.4 ns | +15.6 ns | +37.2 ns | +17.9 ns |
-| 0 °C | +27.0 ns (`skip`) | +27.0 ns | +40.2 ns | +74.9 ns | +58.0 ns | +13.9 ns | +36.1 ns | +18.5 ns |
-| 25 °C | +34.6 ns (`skip`) | +34.6 ns | +51.6 ns | +87.3 ns | +58.6 ns | +12.8 ns | +34.9 ns | +18.7 ns |
-| 70 °C | +39.6 ns (`skip`) | +39.6 ns | +59.8 ns | +92.3 ns | +59.4 ns | +11.7 ns | +33.2 ns | +19.2 ns |
-| 125 °C | +37.2 ns (`skip`) | +37.1 ns | +51.5 ns | +81.0 ns | +58.6 ns | +10.2 ns | +30.6 ns | +20.9 ns |
+| −25 °C | **+14.8 ns** (`skip`) | −1.8 ns | +23.5 ns | +50.3 ns | +57.3 ns | +15.6 ns | +37.1 ns | +17.9 ns |
+| 0 °C | +27.0 ns (`skip`) | +10.8 ns | +40.1 ns | +74.9 ns | +58.0 ns | +13.9 ns | +36.0 ns | +18.5 ns |
+| 25 °C | +34.6 ns (`skip`) | +18.7 ns | +48.8 ns | +88.8 ns | +58.6 ns | +12.7 ns | +34.9 ns | +18.8 ns |
+| 70 °C | +39.6 ns (`skip`) | +24.0 ns | +54.1 ns | +93.7 ns | +59.3 ns | +11.7 ns | +33.2 ns | +19.3 ns |
+| 125 °C | +38.0 ns (`skip`) | +21.7 ns | +48.8 ns | +82.4 ns | +58.6 ns | +10.2 ns | +30.6 ns | +20.9 ns |
 
 With a 400 ns memory read (see Timing).
 
-- Every corner passes setup and hold at 500 ns, in the two-pass check too.
+- Every corner passes setup and hold at 500 ns. The two-pass check fails by 1.8 ns at −25 °C on the `inst` → `skip` path above, which it times with one phase instead of four; the phase-aware check passes there.
 - Cold is the slow corner: the gates' inverting stages and the latch's `Q` slow down. −25 °C is a margin target rather than an operating point.
 - Hold shrinks as it gets hotter: the phase register from the phase master, both open in phase 0, is +10.2 ns at 125 °C. From the inputs, the smallest margin is 23.2–25.2 ns at every corner. The enable settle margin is `bus_a`'s at every corner, the closing margin `block_operand`'s (see Glitch check).
 - The clocks barely move with temperature: `clk_n` rises at 250.2–250.9 ns, and the `clk` slew is 22 ns rising at −25 °C against 17–19 ns elsewhere.
@@ -272,12 +272,12 @@ With a 400 ns memory read (see Timing).
 - **Logic:** the mapped netlist is evaluated per phase for all 65,536 instruction words at once, in a hazard-aware three-valued logic: a net may change if a changing input isn't masked by another input stably at the controlling value, so a reconvergent `a & ~a` counts as a possible glitch, and stable but unknown values never mask. Three windows per phase: the first half (first-half latches transparent), the second half (`clk_n` high; the phase master switching, `inst` open in phase 0, `clk_2` falling), and the phase change itself (static hazards: the same value before and after). Changing sources: latches that may be open, RS flops whose set or clear may change, the phase master, `interrupts`, `bus_d_in` and `clk_2`. Each finding names the instruction words and traces the changing sources back.
 - Like the setup check it assumes no execution from I/O space: in phases 0 and 1 address bit 15 is held at 0. A signal meant to switch (e.g. `l_pc`'s enable at the phase start) is only checked for static hazards.
 
-Result: no findings on the enables and RS inputs at any corner, and no static hazards; one finding on the strobes (below).
+Result: no findings at any corner, and no static hazards.
 
 - **Opening:** every gated enable's decode settles 30.6 ns (125 °C) to 37.2 ns (−25 °C) before its clock term, the worst being `bus_a`'s, which `clk_2` opens through the AO22 at 82 ns (25 °C); the `clk_n`-gated enables have 82 ns (−25 °C) or more. The RS inputs have about 115 ns or more.
-- **Closing:** 17.9 ns (−25 °C) to 20.9 ns (125 °C), `block_operand`'s; `bus_a`'s is 22.6 ns (25 °C). Without the phase decoder the decode starts changing about 5 ns sooner after `clk` rises than with the binary counter. The RS inputs have 25.2 ns or more (25 °C).
+- **Closing:** 17.9 ns (−25 °C) to 20.9 ns (125 °C), `block_operand`'s; `bus_a`'s is 22.6 ns (25 °C). Without the phase decoder the decode starts changing about 5 ns sooner after `clk` rises than with the binary counter. The RS inputs have 24.5 ns or more (25 °C).
 - **Clock overlap:** 51.6 ns (125 °C) to 59.6 ns (−25 °C). The interrupt pins set their sticky flops asynchronously, and the access-violation flop sets the AV interrupt's, by design.
-- **Strobes:** `bus_rd` may change in the first half of phases 0 and 2 when the access-violation flop sets (its `av` gate). That is probably a false positive: the flop only sets when the access is blocked, and then `~block_fetch` or `~block_operand` already holds the strobe low; the check doesn't see the correlation.
+- **Strobes:** `bus_rd` and `bus_wr` are steady inside every phase (see below for `av`).
 
 Its first run found three problems, fixed in `rtl/cpu.py` with early-decoded latches (`early()`):
 
@@ -291,9 +291,10 @@ With the binary phase counter, the strobes had static hazards at the 5→0 (`bus
 
 It also found `bus_wr` changing in phase 1: `av` took `~intdis`, which loads at the start of phase 1. With the AV flag still set when a handler returned to user mode with `SWAPI`, `av` rose 67–84 ns into phase 1 (25 °C) and cut short the write-back of the fetched word, which had started at 40–60 ns: a write of about 25–45 ns, of the word to its own address. `av` now takes the fetch's interrupt enable (`fetch_int_en`, which changes in the second half of phases 5 and 0) through the early user-mode latch, so it only changes at a phase start; in that case the first user fetch is cancelled instead (`rtl/av_noclear.s` tests it). The `phase_fault` flop's set is a `ClkGate` too: ABC had pushed `clk_n` deeper into it, closing it 39 ns after `clk` rose.
 
+That left `bus_rd` changing in the first half of phases 0 and 2, when the AV flag sets. That was a false positive: the flag only sets when the phase's own access is blocked, and then `~block_fetch` or `~block_operand` already holds the strobe low, but the check can't relate the two (the MMU's block latches are unknown to it). The strobes now take `bus_av`, the AV flag as it was at the end of the previous phase (through a pair of latches open on `clk_n`, then `clk`), so their `av` only changes at a phase start and the check proves them clean; only an earlier phase's AV must cancel an access. The flag clears in the second half of phase 1 or 5 and reaches the latch pair about 72 ns after `clk_n` rises (−25 °C), with about 170 ns to spare. Everything else keeps the live `av`.
+
 ## Next steps
 
-- The `bus_rd` finding (see Glitch check): teach the check that the access-violation flop only sets when the access is blocked, or confirm it otherwise.
 - Wire `phase_fault` on the board: an LED, and perhaps a trigger for the reset generator.
 
 - Recognize nets that keep their value across a phase change for each instruction word, to remove the `bus_a` pessimism.
