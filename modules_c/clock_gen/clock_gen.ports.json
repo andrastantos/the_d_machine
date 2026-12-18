@@ -17,10 +17,14 @@
   "sys_clk7_ef": "B26",
   "sys_clk8_ef": "B27",
   "CLK_RST": "B28",
+  "RST_REQ": "B29",
+  "CPU_RST": "B30",
   "GND": "A10,A11",
   "VCC": "B10,B11"
  },
- "inputs": [],
+ "inputs": [
+  "RST_REQ"
+ ],
  "outputs": [
   "sys_clk1",
   "sys_clk2",
@@ -38,6 +42,7 @@
   "sys_clk6_ef",
   "sys_clk7_ef",
   "sys_clk8_ef",
-  "CLK_RST"
+  "CLK_RST",
+  "CPU_RST"
  ]
 }

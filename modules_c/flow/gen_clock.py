@@ -16,7 +16,10 @@ Changes from the simulation schematic:
 - simulation directives are left out; wires left dangling by the removed parts are dropped.
 
 Edge connector (as on the logic boards): GND on A10/A11, VCC on B10/B11, then sys_clk1..8, sys_clk1_ef..sys_clk8_ef
-(the emitter-follower outputs, for heavy loads) and CLK_RST (the power-on reset that also holds the divider).
+(the emitter-follower outputs, for heavy loads), CLK_RST (the power-on reset that also holds the divider), RST_REQ (an
+input: a reset request, pulled down on the board) and CPU_RST (the CPU's reset: set at once by RST_REQ or CLK_RST,
+released only when sys_clk2 rises, by a two-stage synchronizer clocked by sys_clk6 and sys_clk2; through R72, 22 ohm,
+which damps the backplane line's ringing).
 """
 import os, re, sys, json, uuid
 from collections import defaultdict
@@ -32,7 +35,8 @@ G = 1.27                   # KiCad grid
 MARGIN = 25.4
 
 CRYSTAL = {"L1", "C2", "R51", "C3"}         # motional model -> Y1, placed where C3 is
-SIGNALS = [f"sys_clk{k}" for k in range(1, 9)] + [f"sys_clk{k}_ef" for k in range(1, 9)] + ["CLK_RST"]
+SIGNALS = [f"sys_clk{k}" for k in range(1, 9)] + [f"sys_clk{k}_ef" for k in range(1, 9)] + ["CLK_RST", "RST_REQ", "CPU_RST"]
+INPUTS = ["RST_REQ"]
 
 # KiCad symbol per LTspice symbol; pins in LTspice pin order (asc2net.PINS); None: a two-pin part either way round
 KICAD = {"npn": ("tcomp:2N3904", ["1", "2", "3"]), "pnp": ("tcomp:2N3906", ["1", "2", "3"]),   # C B E
@@ -166,7 +170,7 @@ def main():
     height = max((max(ys) - y0) * S + 2 * MARGIN, 160)
 
     sh = gb.Sheet(name, "Clock generator: 8 MHz crystal oscillator, Johnson divider to eight 2 MHz phases, "
-                        "emitter followers, power-on reset", origin=(0, 0))
+                        "emitter followers, power-on reset, CPU reset synchronizer", origin=(0, 0))
     segs = [(T(a), T(b)) for a, b in wires]
     cut_pts = set()                     # LTspice pin and flag points: wires are split there, so junctions show
     kicad_pins = []
@@ -223,6 +227,8 @@ def main():
     sh.text("Edge connector: GND on A10/A11, VCC on B10/B11, signals from B12 upward, then A12 upward.\n"
             "sys_clkN: the divider outputs; sys_clkN_ef: the same through an emitter follower, for heavy loads.\n"
             "CLK_RST: the power-on reset (high while it holds the divider).\n"
+            "RST_REQ (input, pulled down): a reset request. CPU_RST: the CPU's reset, set at once by RST_REQ or\n"
+            "CLK_RST, released only when sys_clk2 rises (the synchronizer).\n"
             "Generated from circuit_sims/bjt/clock_gen.asc by modules_c/flow/gen_clock.py; the crystal's\n"
             "motional model (L1, C2, R51, C3) is Y1.", cx - 20, round(height / 2 / G) * G + 50)
 
@@ -234,7 +240,7 @@ def main():
     sh.segments += [list(sg) for sg in segs]     # after the connector's own wires
     sh.paper = f"User {round(width, 1)} {round(height + 40, 1)}"
     write(sh, os.path.join(d, f"{name}.kicad_sch"), cut_pts)
-    json.dump({"pins": pins, "inputs": [], "outputs": SIGNALS}, open(os.path.join(d, f"{name}.ports.json"), "w"), indent=1)
+    json.dump({"pins": pins, "inputs": INPUTS, "outputs": [x for x in SIGNALS if x not in INPUTS]}, open(os.path.join(d, f"{name}.ports.json"), "w"), indent=1)
     print(f"{name}: {len(syms)} parts, {len(segs)} wire segments")
 
 def write(sh, path, cut_pts):

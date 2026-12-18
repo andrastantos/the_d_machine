@@ -345,7 +345,11 @@ def update_caps(bdir, c):
     body = spice_body(f"{bdir}/latch8/latch8.net.txt")
     st = {**{f"d{b}": 0 for b in range(8)}, "s": 0, "en": 0}
     c["latch8"]["caps_ss"] = c["latch8"]["caps"]
-    c["latch8"]["caps"] = {"d0": max(input_cap_ls(body, st, "d0"), input_cap_ls(body, {**st, "en": 1}, "d0")),
+    # held (EN = 0), the D pin loads differently with Q = 0 and Q = 1: measure both (the DC solve picks either one)
+    # (a 20 mA pulse into or out of each Q for the first 50 ns forces the state; the measurement starts at 120 ns)
+    held = lambda q: body + [f"Iheld{b} {'0 q%d' % b if q else 'q%d 0' % b} PWL(0 20m 50n 20m 51n 0)" for b in range(8)]
+    c["latch8"]["caps"] = {"d0": max(input_cap_ls(held(0), st, "d0"), input_cap_ls(held(1), st, "d0"),
+                                     input_cap_ls(body, {**st, "en": 1}, "d0")),
                            "en": max(input_cap_ls(body, st, "en"), input_cap_ls(body, {**st, **{f"d{b}": 1 for b in range(8)}}, "en")),
                            "s": input_cap_ls(body, st, "s")}
 

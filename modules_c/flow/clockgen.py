@@ -2,11 +2,12 @@
 """
 Characterize the clock generator (circuit_sims/bjt/clock_gen.asc) for STA.
 
-usage: clockgen.py OUT.json [--osc]
+usage: clockgen.py OUT.json [--osc] [--reset]
 
 The schematic is converted with asc2net.py. The crystal oscillator is replaced by an ideal 8 MHz square wave on
 CLK_IN (the crystal takes ~100 us to take over from the amplifier's own ~10 MHz mode; --osc simulates that part
-alone at 25, -25 and 125 C and reports its frequency over 300 us). The divider and its output stages are simulated as drawn, with the
+alone at 25, -25 and 125 C and reports its frequency over 300 us). --reset only reports the reset synchronizer: when
+CPU_RST falls for RST_REQ releases across a period, at RST_LOADS on CPU_RST (writes nothing). The divider and its output stages are simulated as drawn, with the
 same load on all eight outputs, for each load in LOADS.
 
 Followers (FOLLOWERS): an NPN emitter follower with a Schottky diode back to the output (Q3/D2 of
@@ -96,6 +97,35 @@ def divider(load, follower=None):
         d["fall"], d["rise"] = r + (d["fall"] - d["rise"]), r
     return res
 
+RST_LOADS = [30, 100]               # pF on CPU_RST
+RST_STEPS = 20                      # RST_REQ release times across one period
+
+def reset_sync(load):
+    """CPU_RST's release by the reset synchronizer: RST_REQ held high and released at RST_STEPS points across one
+    2 MHz period; for each, when CPU_RST falls (50 %), in ns after the sys_clk1 rise before it, and its fall slew."""
+    body, _ = netlist()
+    body = [l for l in body if l.split()[0] not in OSC]
+    tp = 1e9 / F_XTAL
+    per = 8 * tp / 2
+    body.append(f"Vxtal CLK_IN 0 PULSE(0 {VCC} 0 2n 2n {tp / 2 - 2:.3f}n {tp:.3f}n)")
+    body = [l for l in body if not l.startswith("R71 ")]                 # RST_REQ's pull-down: driven here
+    body += [f"Cl_rst CPU_RST 0 {load}p"] + [f"Cl_{p} {p} 0 100p" for p in PHASES]
+    res = []
+    t_rel0 = 6 * per                                                    # the divider has settled by then
+    for k in range(RST_STEPS):
+        tr = t_rel0 + k * per / RST_STEPS
+        b = body + [f"Vreq RST_REQ 0 PWL(0 {VCC} {tr:.2f}n {VCC} {tr + 5:.2f}n 0)"]
+        t, w = sim(f"clockgen_rst_{load}_{k}", b, tr + 3 * per, 0.2, ["sys_clk1", "CPU_RST", "rs_q1"])
+        f = [x for x in crossings(t, w["CPU_RST"], VCC / 2, "f") if x > tr]
+        r1 = [x for x in crossings(t, w["sys_clk1"], VCC / 2, "r")]
+        if not f:
+            res.append((tr, None, None)); continue
+        ref = max(x for x in r1 if x < f[0])
+        lo = [x for x in crossings(t, w["CPU_RST"], 0.8 * VCC, "f") if x > tr][0]
+        hi = [x for x in crossings(t, w["CPU_RST"], 0.2 * VCC, "f") if x > tr][0]
+        res.append((tr - max(x for x in r1 if x < tr), f[0] - ref, hi - lo))
+    return res
+
 def oscillator(temp=TEMP):
     body, _ = netlist()
     body = [".param VCC=3.3", "VCC VCC 0 {VCC}"] + [l for l in body if l.split()[0] in OSC]
@@ -113,6 +143,16 @@ def main():
     out = sys.argv[1]
     _, rep = netlist()
     print(f"{ASC}: {rep}")
+    if "--reset" in sys.argv:
+        for load in RST_LOADS:
+            r = reset_sync(load)
+            print(f"reset synchronizer, CPU_RST at {load} pF, {TEMP} C: RST_REQ released (ns after sys_clk1 rises)"
+                  " -> CPU_RST falls (ns after the sys_clk1 rise before it), fall slew")
+            for a, b, c in r:
+                print(f"  {a:6.1f} -> " + (f"{b:6.1f}  slew {c:5.1f}" if b is not None else "no release"))
+            ok = [b for _, b, _ in r if b is not None]
+            print(f"  release {min(ok):.1f} to {max(ok):.1f} ns after sys_clk1 rises")
+        return
     if "--osc" in sys.argv:
         for temp in (TEMP, -25, 125):
             print(f"crystal oscillator alone, {temp} C:")

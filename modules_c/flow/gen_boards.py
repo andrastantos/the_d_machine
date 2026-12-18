@@ -300,11 +300,17 @@ def latch8(outdir):
     pos = [(80 + 125 * c, 20 + 140 * r) for r in range(2) for c in range(4)]
     for b, (x, y) in enumerate(pos):
         # Q = D*EN + Q*EN_N + D*Q + S   (hazard-free: the consensus term D*Q holds the value while EN changes)
-        ins = [[f"D{b}", "EN"], [f"Q{b}", "EN_N"], [f"D{b}", f"Q{b}"], ["S"]]
+        ins = [[f"D{b}", "EN"], [f"Q{b}", "EN_N"], [f"D{b}", f"Q{b}"], ["S_R"]]
         s.gate(x, y, ins, f"Q{b}", f"QN{b}", title=f"Bit {b}:  Q{b} = D{b}*EN + Q{b}*/EN + D{b}*Q{b} + S")
         ports[f"B{b}"] = {"D": f"D{b}", "Q": f"Q{b}", "QN": f"QN{b}"}
     # enable inverter: a one-input gate; its first-stage output is EN_N (its second-stage output is unused)
     s.gate(80, 300, [["EN"]], "EN_BUF", "EN_N", title="Enable inverter: EN_N = NOT EN (EN_BUF unused)")
+    # S reaches the eight set PNPs through a series resistor: driven through the backplane's inductance, the PNP
+    # emitter followers oscillate after the reset is released (see the modules_c README, Distributing the reset)
+    s.place(R, "47", 210, 345)
+    s.wire((210, 342.46), (210, 337.38)); s.label("S", 210, 337.38, 90)
+    s.wire((210, 347.54), (210, 352.62)); s.label("S_R", 210, 352.62, 270)
+    s.text("R: 47 ohm in series with S, against oscillation of the set followers on the backplane's reset line.", 220, 345)
     signals = [f"D{b}" for b in range(8)] + [f"Q{b}" for b in range(8)] + [f"QN{b}" for b in range(8)] + ["EN", "S"]
     pins = s.connector(30, 150, signals)
     s.text("Latch: Q follows D while EN = 1 and holds when EN = 0. S = 1 forces Q = 1 (all bits).\n"
