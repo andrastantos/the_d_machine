@@ -390,6 +390,63 @@ def main():
     gated_open = min((lat[p]["rise_min"] for p in lat if "settle" in lat[p] and lat[p].get("rise_min", 0) > wave["clk_n"][0]),
                      default=wave["clk_n"][0])
 
+    # timing through the RS flops: when a flop's Q can change (set or clear), at every latch D it reaches through
+    # logic, against that latch's closing. Pass 1 disconnects the RS inputs and pass 2 disables the flops, so this
+    # is a run of its own: the pass-1 clocks with the RS inputs connected and OpenSTA's preset/clear arcs enabled.
+    # Sources: the clock port for an input with a clock term (its decode settles before the clock opens it, see
+    # the opening check), else the phase register and the first-half latches (the logic check shows those inputs
+    # change only at the start of a phase). Inputs straight from a port or another RS flop are asynchronous by design.
+    fan = {}
+    for t_, i_, p_ in gates:
+        outs = [p_[o] for o in funcs[t_] if p_.get(o)]
+        for pn, n in p_.items():
+            if pn not in funcs[t_]: fan.setdefault(n, []).extend(outs)
+    d_of = {}
+    for i, p_ in latches.items(): d_of.setdefault(p_["D"], []).append(i)
+    rs_dest = {}
+    for f, p_ in rsl.items():
+        seen, todo = {p_["Q"]}, [p_["Q"]]
+        while todo:
+            for o_ in fan.get(todo.pop(), []):
+                if o_ not in seen: seen.add(o_); todo.append(o_)
+        rs_dest[f] = sorted({i for n in seen for i in d_of.get(n, [])})
+    def closing(i):                                     # (min, max) closing of latch i, from the clk rise starting
+        en = latches[i]["EN"]                           # the phase it closes in or the one before
+        if en in ("clk", "clk_sel", "clk_n", "clk_2"):
+            c = wave.get(en, wave["clk"]); return (c[1], c[1])
+        pr = net2probe.get(en)
+        v = lat.get(pr) if pr else None
+        if v is None: return None
+        if v.get("first_half"): return (v["close_min"], v["close_max"])
+        return (P + v["fall_min"], P + v["fall_max"])
+    p1rs = "set sta_preset_clear_arcs_enabled 1\n" + "\n".join(
+        l_ for l_ in p1.split("\n") if not re.match(r"disconnect_pin \S+ RS_\S+/[SR]$", l_))
+    rs_src = {"clk_n": "[get_ports clk_n]", "clk_2": "[get_ports clk_2]", "-": f"[get_cells {{{launch}}}]"}
+    rs_arcs, rs_async = [], []
+    t = p1rs
+    for f in sorted(rsl):
+        for arc in ("S", "R"):
+            n = rsl[f][arc]
+            if not rs_dest[f] or n in ("1'b0", "rst"): continue
+            gb = gated_by.get(n, "-")
+            # clk_n anywhere in its logic (not only on the last gate): steady 0 in the first half of every phase
+            if gb == "-" and n in drv and all(((res_w1[k].get(n, U).one | res_w1[k].get(n, U).chg) & valid[k]) == 0
+                                              for k in range(6)):
+                gb = "clk_n"
+            if gb == "-" and n not in drv:
+                rs_async.append(f"{f}/{arc}"); continue
+            rs_arcs.append((f, arc, gb))
+            for i in rs_dest[f]:
+                for mm in ("max", "min"):
+                    t += (f'puts "\\n@@Q {f}:{arc}:{i}:{mm}"\n'
+                          f"report_checks -from {rs_src[gb]} -through [get_pins {f}/{arc}] -through [get_pins {f}/Q] "
+                          f"-to [get_pins {i}/D] -path_delay {mm} -unconstrained -format end -digits 2\n")
+    rs_arr = {}
+    for blk in run_sta(t, "glitch_rs.tcl").split("\n@@")[1:]:
+        head, body = (blk.split("\n", 1) + [""])[:2]
+        m = re.search(r"^\S+/D \(LATCH\w*\)\s+\S+\s+([-\d.]+)", body, re.M)
+        if head.startswith("Q ") and m: rs_arr[head[2:].strip()] = float(m.group(1))
+
     # report
     name_of = lambda n: watch.get(n, n)
     o = ["Glitch check of the latch enables and RS-flop set/clear inputs (see glitch_phase.py).", "",
@@ -428,6 +485,26 @@ def main():
         o.append(f"Clock overlap (clk_n | clk_2, bus_a): clk_n rises at {wave['clk_n'][0]:.1f} ns, clk_2 falls at {wave['clk_2'][1]:.1f} ns: "
                  f"overlap {ov:.1f} ns" + ("   VIOLATION" if ov <= 0 else ""))
         o.append("")
+    o.append("Timing, through the RS flops: when Q can change (set or clear), at each latch D it reaches, against that")
+    o.append("latch's closing: settled before it, or arriving after it (then the latch takes it at its next closing)")
+    o.append(f"  {'flop':<22s} {'arc':>3s} {'via':>6s} {'latch':<38s} {'arrives':>15s} {'closes':>15s} {'margin':>8s}")
+    worst_rs = None
+    for f, arc, gb in rs_arcs:
+        best = None
+        for i in rs_dest[f]:
+            a0, a1 = rs_arr.get(f"{f}:{arc}:{i}:min"), rs_arr.get(f"{f}:{arc}:{i}:max")
+            c = closing(i)
+            if a0 is None or a1 is None or c is None: continue
+            m = max(c[0] - a1, a0 - c[1])
+            if best is None or m < best[0]: best = (m, i, a0, a1, c)
+        if best is None:
+            o.append(f"  {f:<22s} {arc:>3s} {gb:>6s} (no path from a timed source)"); continue
+        m, i, a0, a1, c = best
+        worst_rs = m if worst_rs is None else min(worst_rs, m)
+        o.append(f"  {f:<22s} {arc:>3s} {gb if gb != '-' else 'phase':>6s} {i[:38]:<38s} {a0:6.1f}-{a1:6.1f}  {c[0]:6.1f}-{c[1]:6.1f}  {m:8.1f}"
+                 + ("   VIOLATION" if m < 0 else ""))
+    if rs_async: o.append("  asynchronous by design (not timed): " + ", ".join(rs_async))
+    o.append("")
     o.append("Logic: enables and RS inputs that may change while their window is open")
     o.append("  (W1 first half, W2 second half; words: how many instruction words, e.g. one of them)")
     if not findings: o.append("  none")
@@ -456,7 +533,8 @@ def main():
     o.append("")
     nlog = sum(1 for (what, n, gb, srcs) in grp if not by_design(n, srcs))
     o.append(f"Worst decode settle margin: {worst_t:.1f} ns; worst closing margin: {worst_c:.1f} ns; "
-             f"{nlog} logic findings (plus asynchronous inputs by design), {len(hazards)} static hazards")
+             + (f"worst RS output margin: {worst_rs:.1f} ns; " if worst_rs is not None else "")
+             + f"{nlog} logic findings (plus asynchronous inputs by design), {len(hazards)} static hazards")
     txt = "\n".join(o) + "\n"
     open(os.path.join(wd, "glitch_phase.txt"), "w").write(txt)
     print(txt, end="")
