@@ -373,12 +373,13 @@ The simulation adds to the static checks; it doesn't replace them. It times only
 ## Next steps
 
 - Wire `phase_fault` on the board to an LED (as a reset source, see `RST_REQ` below).
-- Check the backplane's `rst` line again once it is laid out, including which gate input sits nearest the clock board.
+- Check the backplane's `rst` line again once it is laid out, including which gate input sits nearest the clock board. Update `rst_backplane.py`'s loads first: it still has 8 gate inputs on `rst`, where the reset rework left 4 and the `phase_fault` flop's clear.
 - The source of `RST_REQ`: a power-on reset that outlasts the crystal start-up (`CLK_RST`'s 1 µs doesn't), a button, and perhaps `phase_fault`. Find the shortest reset the CPU needs.
 - Characterize the latch's D → Q delay; the gate-level simulation uses EN → Q for it.
 - Run the gate-level simulation at the other corners and on larger programs (the newlib test suite on the ISA simulator's binaries).
 - Recognize nets that keep their value across a phase change for each instruction word, to remove the `bus_a` pessimism.
 - Memory timing from the address: the 400 ns read time counts from the phase start, not from when the physical address reaches the memory, and applies in every phase.
+- The first read after reset is short: the reset instruction's operand read (the vector at address 0) starts when the phase register's board leaves reset, up to about 181 ns into the phase, and ends as usual. The memory model times it from the phase start, so it can't see this. The memory (or the vector's source, e.g. a ROM) must answer in that time; this bears on how the CPU boots.
 - Decide the transistor budget for `latch8` and the slice boards.
 - Decide how the CPU boots (ROM or the I/O-space kludge). The setup and glitch checks assume it never fetches from the I/O page (address bit 15 held at 0 in phases 0 and 1).
 - `bus_rd`'s address: in phases 0 and 2 the read strobe rises before the address latch opens, so the memory briefly sees the previous address with the read active. Re-check when the memory interface is designed.
