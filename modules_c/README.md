@@ -175,7 +175,7 @@ At the 108 pF of the `clk` net:
     The times are after `sys_clk1` rises. `clk` (`sys_clk1_ef`) rises 1–6 ns later.
   - Assertion takes about 20 ns, with a 19 ns rise at 100 pF.
   - At power-on, `CLK_RST` holds `CPU_RST` high, and it releases 85 ns after a `sys_clk1` rise, about 0.4 µs after the divider starts.
-  - The extra load moves the clock edges by under 1 ns. `lib/clock_gen.json` hasn't been regenerated.
+  - Its gates load `sys_clk2` and `sys_clk6`: at 25 °C `sys_clk2_ef` (`clk_2`) rises 0.8 ns later, with 2.3 ns more slew; the other clocks move by under 0.3 ns. The clock data (`lib/clock_gen.json`, every corner) includes it.
   - These times are for `CPU_RST` alone. On the backplane, with the CPU's whole `rst` net, the latest board releases 157–181 ns after `sys_clk1` (below).
 
 ### Distributing the reset
@@ -228,7 +228,7 @@ The detailed results below are at 25 °C (see Temperature corners for the others
 |---|---|---|---|---|
 | `clk` | `sys_clk1` through its follower (`sys_clk1_ef`) | 48 pF (366 pF with `clk_sel`) | 0 / 244 | 19 / 14 ns |
 | `clk_n` | `sys_clk5` through its follower (`sys_clk5_ef`) | 274 pF | 250 / 492 | 19 / 12 ns |
-| `clk_2` | `sys_clk2` through its follower (`sys_clk2_ef`) | 15 pF | 66 / 308 | 18 / 9 ns |
+| `clk_2` | `sys_clk2` through its follower (`sys_clk2_ef`) | 15 pF | 66 / 308 | 19 / 9 ns |
 | `clk_sel` | the same follower as `clk` (`sys_clk1_ef`) | 318 pF (366 pF with `clk`) | 0 / 244 | 19 / 14 ns |
 
 Every clock goes through a follower, so its edges stay put as loads are added; at the light loads of `clk` and `clk_2` that costs a few ns of slew today. `clk` and `clk_sel` share `sys_clk1_ef`. `clk_sel` enables the early-decoded ALU controls (selects, command, inversions, carry-in). These latches are decoded from the next phase (the phase master) and open in the first half of the phase. That way the ALU starts at the phase change instead of when `clk_n` rises. Outputs are required at the `clk` rising edge. `rst` and `interrupts` are asynchronous (false paths).
@@ -293,11 +293,11 @@ The 25 °C mapping, timed with each corner's library and clocks (`flow/run_all.s
 
 | Corner | Setup (phase-aware) | Two-pass | `block_operand` (from memory) | `block_fetch` | `inst` from memory | Hold | Enable settle margin | Enable closing margin |
 |---|---|---|---|---|---|---|---|---|
-| −25 °C | **+14.6 ns** (`skip`) | +14.6 ns | +23.1 ns | +49.8 ns | +57.2 ns | +15.7 ns | +37.1 ns | +15.5 ns |
-| 0 °C | +26.9 ns (`skip`) | +26.9 ns | +39.7 ns | +74.5 ns | +57.9 ns | +14.0 ns | +36.0 ns | +16.9 ns |
-| 25 °C | +34.4 ns (`skip`) | +34.4 ns | +51.1 ns | +86.9 ns | +58.4 ns | +12.8 ns | +34.9 ns | +17.9 ns |
-| 70 °C | +39.6 ns (`skip`) | +39.6 ns | +59.7 ns | +92.3 ns | +59.3 ns | +11.6 ns | +33.2 ns | +19.0 ns |
-| 125 °C | +37.2 ns (`skip`) | +37.1 ns | +51.5 ns | +81.0 ns | +58.6 ns | +10.2 ns | +30.6 ns | +20.9 ns |
+| −25 °C | **+14.6 ns** (`skip`) | +14.6 ns | +23.1 ns | +49.8 ns | +57.2 ns | +15.7 ns | +38.0 ns | +15.5 ns |
+| 0 °C | +26.9 ns (`skip`) | +26.9 ns | +39.7 ns | +74.5 ns | +57.9 ns | +14.0 ns | +36.8 ns | +17.0 ns |
+| 25 °C | +34.4 ns (`skip`) | +34.4 ns | +51.1 ns | +86.9 ns | +58.4 ns | +12.8 ns | +35.6 ns | +17.9 ns |
+| 70 °C | +39.6 ns (`skip`) | +39.6 ns | +59.7 ns | +92.3 ns | +59.3 ns | +11.6 ns | +33.7 ns | +19.0 ns |
+| 125 °C | +37.2 ns (`skip`) | +37.1 ns | +51.5 ns | +81.0 ns | +58.6 ns | +10.2 ns | +30.9 ns | +20.9 ns |
 
 With a 400 ns memory read (see Timing).
 
@@ -321,9 +321,9 @@ With a 400 ns memory read (see Timing).
 
 Result: no findings at any corner, and no static hazards.
 
-- **Opening:** every gated enable's decode settles 30.6 ns (125 °C) to 37.2 ns (−25 °C) before its clock term, the worst being `bus_a`'s, which `clk_2` opens through the AO22 at 82 ns (25 °C); the `clk_n`-gated enables have 82 ns (−25 °C) or more. The RS inputs have about 115 ns or more.
+- **Opening:** every gated enable's decode settles 30.9 ns (125 °C) to 38.0 ns (−25 °C) before its clock term, the worst being `bus_a`'s, which `clk_2` opens through the AO22 at 82 ns (25 °C); the `clk_n`-gated enables have 82 ns (−25 °C) or more. The RS inputs have about 115 ns or more.
 - **Closing:** 15.5 ns (−25 °C) to 20.9 ns (125 °C). The worst is the AV flag's clear at every corner (17.9 ns at 25 °C; 24.5 ns before the reset rework, which remapped its logic), then `block_operand`'s enable (20.0 ns); `bus_a`'s is 22.6 ns (25 °C). Without the phase decoder the decode starts changing about 5 ns sooner after `clk` rises than with the binary counter. - **Through the RS flops:** 73.2 ns (−25 °C) to 87.2 ns (70 °C): the AV flag's set reaches `alu_c_in` by 162 ns (25 °C), 83 ns before that first-half latch closes (by 141 ns before the reset rework); its clear, from `clk_n`, reaches the latches about 350 ns into the phase, after the first-half latches have closed. The interrupt flags' clears have 155 ns or more.
-- **Clock overlap:** 51.6 ns (125 °C) to 59.6 ns (−25 °C). The interrupt pins set their sticky flops asynchronously, and the access-violation flop sets the AV interrupt's, by design.
+- **Clock overlap:** 51.7 ns (125 °C) to 59.8 ns (−25 °C). The interrupt pins set their sticky flops asynchronously, and the access-violation flop sets the AV interrupt's, by design.
 - **Strobes:** `bus_rd` and `bus_wr` are steady inside every phase (see below for `av`).
 
 Its first run found three problems, fixed in `rtl/cpu.py` with early-decoded latches (`early()`):
@@ -372,7 +372,7 @@ The simulation adds to the static checks; it doesn't replace them. It times only
 
 ## Next steps
 
-- Wire `phase_fault` on the board: an LED, and perhaps a trigger for the reset generator.
+- Wire `phase_fault` on the board to an LED (as a reset source, see `RST_REQ` below).
 - Check the backplane's `rst` line again once it is laid out, including which gate input sits nearest the clock board.
 - Fix the Liberty S-pin capacitance (the whole board's per bit).
 - The source of `RST_REQ`: a power-on reset that outlasts the crystal start-up (`CLK_RST`'s 1 µs doesn't), a button, and perhaps `phase_fault`. Find the shortest reset the CPU needs.
