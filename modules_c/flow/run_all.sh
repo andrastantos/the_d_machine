@@ -21,8 +21,9 @@
 #   corners  sta at every temperature in CORNERS (default "0 70"), building a corner's library first only if
 #            lib/<C>C/tdm_c.lib is missing; one summary line per corner, reports in build/synth_<C>C/
 #   gatesim  gate-level simulation of the mapped netlist with SDF delays from the CHAR_TEMP library, the rtl/ test
-#            programs compared with the RTL model (gatesim.py; TESTS="..." picks some, TYP/INIT/SEED/BUS/RST_AT
-#            vary it) -> build/gatesim/ (25 C) or build/gatesim_<C>C/
+#            programs compared with the RTL model, then tb_cpu with 8 more reset release orders (gatesim.py;
+#            TESTS="..." picks programs, TYP/INIT/SEED/BUS/RST_AT/RST_SKEW/RST_ORDERS vary it) -> build/gatesim/ (25 C)
+#            or build/gatesim_<C>C/
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 mc=$(dirname "$here")

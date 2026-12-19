@@ -20,7 +20,8 @@ board) shares one, every gate input and the phase_fault flop has its own. RST_SK
 14:96, so the loads release 99-181 ns after clk, as flow/rst_backplane.py finds with the loads spread out);
 RST_SPREAD=rand (default: uniform in the range, seeded by RST_SEED, default SEED), min or max (every load at that
 end), or none (one rst, no delays). RST_SKEW_GATE=lo:hi gives the gate inputs and the phase_fault flop a range of
-their own (default RST_SKEW's). The delays are listed in <out dir>/rst_release.txt.
+their own (default RST_SKEW's). With rand, RST_ORDERS more release orders (default 8, seeds RST_SEED+1 on) each
+run RST_ORDER_TEST (default tb_cpu): the order only matters while the CPU comes out of reset. The delays are listed in <out dir>/rst_release.txt.
 
 Tests: tb_cpu, av1..av4, memdest, intpend, istat, av_noclear (sources in ../rtl). Default: all.
 Results in <out dir>/gatesim.txt; per test: <test>.rtl.log, <test>.gate.log.
@@ -39,6 +40,8 @@ RST_AT = float(os.environ.get("RST_AT", "85"))   # ns after clk rises that CPU_R
 RST_SKEW = [float(x) for x in os.environ.get("RST_SKEW", "14:96").split(":")]   # each load's further delay, ns
 RST_SPREAD = os.environ.get("RST_SPREAD", "rand")   # rand, min, max or none
 RST_SEED = int(os.environ.get("RST_SEED", str(SEED)))
+RST_ORDERS = int(os.environ.get("RST_ORDERS", "8"))   # more random release orders, RST_SEED+1 on
+RST_ORDER_TEST = os.environ.get("RST_ORDER_TEST", "tb_cpu")   # the program each of them runs
 RST_SKEW_GATE = [float(x) for x in os.environ.get("RST_SKEW_GATE", "%g:%g" % tuple(RST_SKEW)).split(":")]  # the gate loads' range
 BUS = os.environ.get("BUS", "rand")            # data bus while not valid: rand (garbage, 0xffff when idle) or x
 
@@ -133,16 +136,16 @@ def sdf(lib, synth, out):
     for inst, cell in re.findall(r"^replace_cell (\S+) (\S+)$", "\n".join(tcl), re.M):
         v, n = re.subn(rf"^(\s*)\w+ {re.escape(inst)} \(", rf"\1{cell} {inst} (", v, count=1, flags=re.M)
         assert n == 1, inst
-    v = rst_delays(v, out)
-    open(f"{out}/cpu_sim.v", "w").write(v)
+    BASE[0] = v
     for inst, conns in re.findall(r"^\s*\w+ (\S+) \((.*?)\);", v, re.M | re.S):
         nets = re.findall(r"\.(\w+)\(([^)]*)\)", conns)
         SHARED[inst] = {p for p, n in nets if sum(1 for _, x in nets if x == n) > 1}
 
-def rst_delays(v, out):
-    """Give each load on rst its own copy, released after the backplane delay of its board (see the docstring)."""
+def rst_delays(v, out, seed, tag=""):
+    """Give each load on rst its own copy, released after the backplane delay of its board (see the docstring).
+    Returns the netlist and (loads, earliest, latest release), or None if every load releases at once."""
     if RST_SPREAD == "none":
-        return v
+        return v, None
     loads = re.findall(r"^\s*(\w+) (\S+) \(([^;]*?\(rst\)[^;]*?)\);", v, re.M | re.S)
     groups = {}
     for cell, inst, conns in loads:
@@ -153,7 +156,7 @@ def rst_delays(v, out):
         members = sorted(groups[key])
         boards += [(key, members[i:i + 8]) for i in range(0, len(members), 8)]
     import random
-    rnd = random.Random(RST_SEED)
+    rnd = random.Random(seed)
     def pick(key):
         lo, hi = RST_SKEW if key.startswith("latch") else RST_SKEW_GATE
         return {"min": lo, "max": hi}[RST_SPREAD] if RST_SPREAD in ("min", "max") else round(rnd.uniform(lo, hi), 1)
@@ -167,13 +170,19 @@ def rst_delays(v, out):
     v, n = re.subn(r"^(\s*input rst;\n)", lambda m: m.group(1) + decl, v, count=1, flags=re.M)
     assert n == 1 and "(rst)" not in v
     rel = [RST_AT + d for d in delay]
-    open(f"{out}/rst_release.txt", "w").write(
+    open(f"{out}/rst_release{tag}.txt", "w").write(
         f"rst at the clock board released {RST_AT:g} ns after clk; each load's release, ns after clk:\n" +
         "".join(f"{RST_AT + d:6.1f}  {key}: {' '.join(m)}\n" for (key, m), d in zip(boards, delay)))
-    RST_INFO[:] = [len(boards), min(rel), max(rel)]
-    return v
+    return v, (len(boards), min(rel), max(rel))
 
-RST_INFO = []
+BASE = [None]
+
+def rst_text(info, seed):
+    if info is None:
+        return "every load at once"
+    return (f"{info[0]} loads release {info[1]:g}-{info[2]:g} ns after clk (RST_SKEW {RST_SKEW[0]:g}:{RST_SKEW[1]:g}"
+            + (f", gates {RST_SKEW_GATE[0]:g}:{RST_SKEW_GATE[1]:g}" if RST_SKEW_GATE != RST_SKEW else "")
+            + f", {RST_SPREAD}" + (f", seed {seed}" if RST_SPREAD == "rand" else "") + ")")
 
 def shared(line):
     """an SDF 'Unable to match ModPath' for an input whose net also drives another pin of the instance"""
@@ -198,21 +207,24 @@ def main():
     defs = (f"-Ptb.PERIOD={per} -Ptb.CLK_FALL={wf['clk'][1]} -Ptb.CLKN_RISE={wf['clk_n'][0]} "
             f"-Ptb.CLKN_FALL={wf['clk_n'][1]} -Ptb.CLK2_RISE={wf['clk_2'][0]} -Ptb.CLK2_FALL={wf['clk_2'][1]}"
             f" -Ptb.RST_AT={RST_AT}")
-    sh(f"iverilog -gspecify -s tb {defs} -DGATESIM_INIT=tb.init_bit\\(0\\) -DGATESIM_SETTLED=tb.settled -o {out}/tb_gate.vvp {HERE}/tb_gate.v {out}/cells.v {out}/cpu_sim.v", env=env)
+    def build(seed, tag):
+        v, info = rst_delays(BASE[0], out, seed, tag)
+        open(f"{out}/cpu_sim{tag}.v", "w").write(v)
+        sh(f"iverilog -gspecify -s tb {defs} -DGATESIM_INIT=tb.init_bit\\(0\\) -DGATESIM_SETTLED=tb.settled -o {out}/tb_gate{tag}.vvp {HERE}/tb_gate.v {out}/cells.v {out}/cpu_sim{tag}.v", env=env)
+        return info
+    info = build(RST_SEED, "")
     res = [f"Gate-level simulation: {os.path.basename(lib)}, delays {TYP}, power-up state {INIT}"
            + (f" (seed {SEED})" if INIT == "rand" else "") + f", invalid bus {BUS}, netlist {synth}/cpu_c.v",
-           f"Reset: CPU_RST released {RST_AT:g} ns after clk" + (f"; {RST_INFO[0]} loads release {RST_INFO[1]:g}-{RST_INFO[2]:g} ns after clk"
-           f" (RST_SKEW {RST_SKEW[0]:g}:{RST_SKEW[1]:g}" + (f", gates {RST_SKEW_GATE[0]:g}:{RST_SKEW_GATE[1]:g}" if RST_SKEW_GATE != RST_SKEW else "") + f", {RST_SPREAD}" + (f", seed {RST_SEED}" if RST_SPREAD == "rand" else "") + ")"
-           if RST_INFO else ", to every load at once"), ""]
+           f"Reset: CPU_RST released {RST_AT:g} ns after clk; {rst_text(info, RST_SEED)}", ""]
     ok = True
-    for t in tests:
+    def run(t, tag, label):
         hexf, binf = image(t, out)
-        rlog, glog = f"{out}/{t}.rtl.log", f"{out}/{t}.gate.log"
+        rlog, glog = f"{out}/{t}.rtl.log", f"{out}/{t}{tag}.gate.log"
         if not os.path.exists(rlog) or os.path.getmtime(rlog) < os.path.getmtime(f"{RTL}/cpu.py"):
             cmd = f"python3 {RTL}/tb_cpu.py" if t == "tb_cpu" else f"python3 {RTL}/tb_fetch_av.py {binf}"
             r = subprocess.run(cmd, shell=True, capture_output=True, text=True, cwd=out)
             open(rlog, "w").write(r.stdout + r.stderr)
-        r = subprocess.run(f"vvp -n {out}/tb_gate.vvp +hex={hexf} +sdf={out}/cpu.sdf +phases=6000 +init={INIT} +seed={SEED} +bus={BUS}", shell=True,
+        r = subprocess.run(f"vvp -n {out}/tb_gate{tag}.vvp +hex={hexf} +sdf={out}/cpu.sdf +phases=6000 +init={INIT} +seed={SEED} +bus={BUS}", shell=True,
                            capture_output=True, text=True, cwd=out, env=env)
         open(glog, "w").write(r.stdout + r.stderr)
         re_ = rtl_events(rlog); ge = gate_events(glog)
@@ -222,17 +234,29 @@ def main():
         # a net on two input pins of one cell keeps one path (Icarus): the other pin's delay applies; not an error
         sdf_err = [l.strip() for l in open(glog) if ("SDF ERROR" in l or "SDF WARNING" in l) and not shared(l)]
         diff = next((i for i in range(max(len(re_), len(ge))) if i >= len(re_) or i >= len(ge) or re_[i] != ge[i]), None)
-        good = diff is None and rx and gx and rx.group(1) == gx.group(1) and not warns
-        ok &= bool(good)
-        res.append(f"{t:<11s} {'PASS' if good else 'FAIL'}  exit RTL {rx.group(1) if rx else '-'}, gate {gx.group(1) if gx else '-'};"
-                   f" {len(ge)} gate events, {len(re_)} RTL; {len(warns)} warnings")
+        good = bool(diff is None and rx and gx and rx.group(1) == gx.group(1) and not warns)
+        out_l = [f"{label:<11s} {'PASS' if good else 'FAIL'}  exit RTL {rx.group(1) if rx else '-'}, gate {gx.group(1) if gx else '-'};"
+                 f" {len(ge)} gate events, {len(re_)} RTL; {len(warns)} warnings"]
         if diff is not None:
             fmt = lambda e: f"phase {e[0]} {e[1]} {e[2] if e[2] is None else f'{e[2]:04x}'} {e[3] if e[3] is None else f'{e[3]:04x}'}"
-            res.append(f"    first difference at event {diff}: RTL {fmt(re_[diff]) if diff < len(re_) else '(none)'}, "
-                       f"gate {fmt(ge[diff]) if diff < len(ge) else '(none)'}")
-        res += [f"    {w}" for w in warns[:5]]
-        if sdf_err: res.append(f"    {len(sdf_err)} SDF messages, e.g. {sdf_err[0]}")
-        print(res[-1] if diff is None and not warns else "\n".join(res[-3:]), flush=True)
+            out_l.append(f"    first difference at event {diff}: RTL {fmt(re_[diff]) if diff < len(re_) else '(none)'}, "
+                         f"gate {fmt(ge[diff]) if diff < len(ge) else '(none)'}")
+        out_l += [f"    {w}" for w in warns[:5]]
+        if sdf_err: out_l.append(f"    {len(sdf_err)} SDF messages, e.g. {sdf_err[0]}")
+        print("\n".join(out_l), flush=True)
+        return good, out_l
+    for t in tests:
+        good, lines = run(t, "", t)
+        ok &= good; res += lines
+    # more release orders, each with one program: the order only matters while the CPU comes out of reset
+    if RST_SPREAD == "rand" and RST_ORDERS:
+        res += ["", f"Other reset release orders ({RST_ORDER_TEST} each):"]
+        for k in range(1, RST_ORDERS + 1):
+            seed = RST_SEED + k
+            info = build(seed, f"_r{seed}")
+            good, lines = run(RST_ORDER_TEST, f"_r{seed}", f"seed {seed}")
+            ok &= good
+            res += [lines[0] + f"; {rst_text(info, seed).split(' (')[0]}"] + lines[1:]
     open(f"{out}/gatesim.txt", "w").write("\n".join(res) + "\n")
     print("\n".join(res))
     sys.exit(0 if ok else 1)
