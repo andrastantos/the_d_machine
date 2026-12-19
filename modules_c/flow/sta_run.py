@@ -52,7 +52,7 @@ def interp(xs, ys, x):
 probes = json.load(open(os.path.join(wd, "en_probes.json")))      # port name -> bit id
 # ---------------- latch variants by QN load ----------------
 libtxt = open(lib).read()
-qn_cells = sorted((int(b), c) for b, c in re.findall(r"EN->Q timed with QN loaded (\d+) pF\. \*/\n\s*cell \((\w+)\)", libtxt))
+qn_cells = sorted((int(b), c) for b, c in re.findall(r"EN->Q timed with QN loaded (\d+) pF\.\n[^\n]*\*/\n\s*cell \((\w+)\)", libtxt))
 replace = []
 if len(qn_cells) > 1:
     netv0 = open(os.path.join(wd, "cpu_c.v")).read()
@@ -88,6 +88,42 @@ if cg:
               "\n".join(f'puts "NET {c}"\nreport_net -digits 2 {c}' for c in clocks), "clknet")
     for c, body in re.findall(r"NET (\S+)\n(.*?)(?=NET |\Z)", out, re.S):
         loads[c] = float(re.search(r"Total capacitance:\s*([\d.]+)", body).group(1))
+# ---------------- latch boards: the EN and S load of their unused bits ----------------
+# Each LATCH pin carries an eighth of the board's EN and S load (libgen.py). The bits are packed onto boards by
+# (EN, S) group, so a group's last board may have unused bits; they still load EN and S. Their share goes on the net:
+# a set_load on the enable nets (on the probe ports in pass 1), and onto the generator's load for a clock port.
+bl = re.search(r"Board loads: EN ([\d.]+) pF, S ([\d.]+) pF", libtxt)
+board_en, board_s = (float(bl.group(1)), float(bl.group(2))) if bl else (0.0, 0.0)
+group_bits = {}
+for conns in re.findall(r"^\s*LATCH\w* \S+ \((.*?)\);", netv, re.M):
+    pin = dict(re.findall(r"\.(\w+)\(([^)]*)\)", conns))
+    group_bits[(pin["EN"], pin.get("S", "1'b0"))] = group_bits.get((pin["EN"], pin.get("S", "1'b0")), 0) + 1
+extra_load = {}
+for (en, sn), n in sorted(group_bits.items()):
+    unused = -n % 8
+    if unused:
+        extra_load[en] = extra_load.get(en, 0.0) + unused * board_en / 8
+        if not sn.startswith("1'b"):
+            extra_load[sn] = extra_load.get(sn, 0.0) + unused * board_s / 8
+ports_in = set(re.findall(r"^\s*input\s+(?:\[[^]]*\]\s*)?(\w+)\s*;", netv, re.M))
+ports_out = set(re.findall(r"^\s*output\s+(?:\[[^]]*\]\s*)?(\w+)\s*;", netv, re.M))
+net2probe = {(b if isinstance(b, str) else f"n{b}"): p for p, b in probes.items()}
+def board_loads(probe_netlist):
+    """set_load lines for the unused bits' EN and S load (input ports have an ideal driver: nothing to add)"""
+    lines = []
+    for net, c in sorted(extra_load.items()):
+        if net in ports_in:
+            continue
+        name = net2probe.get(net, net) if probe_netlist else net
+        obj = "ports" if (name in ports_out or (probe_netlist and name in probes)) else "nets"
+        lines.append(f"set_load {c:.2f} [get_{obj} {name}]")
+    return lines
+for net, c in sorted(extra_load.items()):
+    print(f"latch boards: {c:.1f} pF of unused bits on {net}" + (" (generator load)" if net in clocks else
+                                                                   " (ideal input port)" if net in ports_in else ""))
+for c in clocks:
+    if c in loads and c in extra_load:
+        loads[c] += extra_load[c]
 # clock nets on the same generator output (clk and clk_sel both on sys_clk1_ef) load it together
 if loads:
     shared = {c: sum(loads[o] for o, p in clocks.items() if p == ph) for c, ph in clocks.items()}
@@ -129,7 +165,7 @@ loop_cuts = [f"set_disable_timing [get_cells {{{' '.join(rsl)}}}]"] if rsl else 
 # For each enable net (probe port): when it closes (its falling edge), through clk_n for enables gated by it, else
 # through the decode of the phase register. For gated enables also when the decode in front of the gate has settled
 # after the phase change, which must be before clk_n rises and opens the gate.
-t = [f"read_liberty {lib}", f"read_verilog {wd}/cpu_c_probe.v", "link_design Cpu"] + replace + clk_sdc + [
+t = [f"read_liberty {lib}", f"read_verilog {wd}/cpu_c_probe.v", "link_design Cpu"] + replace + board_loads(True) + clk_sdc + [
      "set_propagated_clock [all_clocks]",
      f"set_input_delay 0 -clock clk [delete_from_list [all_inputs] [get_ports {{{clock_ports}}}]]",
      f"set_input_delay -max {MEM_READ} -clock clk [get_ports bus_d_in*]",
@@ -304,7 +340,7 @@ def inst_multicycles():
 mc_lines, mc_summary = inst_multicycles()
 bit2probe = {(b if isinstance(b, str) else f"n{b}"): p for p, b in probes.items()}
 clkinfo = []
-t = [f"read_liberty {lib}", f"read_verilog {wd}/cpu_c.v", "link_design Cpu"] + replace + [
+t = [f"read_liberty {lib}", f"read_verilog {wd}/cpu_c.v", "link_design Cpu"] + replace + board_loads(False) + [
      f"create_clock -name vclk -period {P}"] + loop_cuts
 for k, (en, insts) in enumerate(sorted(groups.items())):
     p = bit2probe.get(en, en)

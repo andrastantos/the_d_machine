@@ -108,6 +108,8 @@ class Lib:
         caps = {k: v[0] for k, v in L["caps"].items()}
         sh = L["constraints"]
         en_share = caps["en"] / 8      # one bit's share of the board's EN load (8 PNP bases + the EN inverter)
+        # EN and S are common to the board: each bit carries an eighth of the board's load. A board with unused bits
+        # still has all eight on its EN and S; sta_run.py adds their share to the net (the board loads in the header).
         # Q is driven from QN inside the board, so EN->Q depends on QN's load too. LATCH is timed with QN at the middle
         # bucket; LATCH_QN<b> with QN at bucket b (sta_run.py swaps each instance to the cell for its QN load).
         variants = [("LATCH", L["en_q"]["Q"])]
@@ -120,7 +122,8 @@ class Lib:
     def latch_cell(self, L, caps, sh, en_share, cell, q_arc):
         s = ["  /* One bit of the 8-bit latch board, as a flip-flop for STA (see the file header).",
              "     Board: Q = D EN + Q /EN + D Q + S; QN = NOT Q. EN and S are common to the 8 bits of a board.",
-             f"     EN->Q timed with QN loaded {cell[8:] or L.get('q_nominal', 'like Q')} pF. */",
+             f"     EN->Q timed with QN loaded {cell[8:] or L.get('q_nominal', 'like Q')} pF.",
+             f"     Board loads: EN {caps['en']:.3f} pF, S {caps['s']:.3f} pF; each bit's pin has an eighth. */",
              f"  cell ({cell}) {{", "    area : 0.125;",
              '    ff (IQ, IQN) {', '      clocked_on : "EN";', '      next_state : "D";', '      preset : "S";', "    }"]
         s += self.pin_in("D", caps["d0"], [
@@ -131,7 +134,7 @@ class Lib:
             f"        rise_constraint (scalar) {{ values (\"{sh['hold_rise']:g}\"); }}",
             f"        fall_constraint (scalar) {{ values (\"{sh['hold_fall']:g}\"); }}", "      }"])
         s += self.pin_in("EN", en_share, ["      clock : true;"])
-        s += self.pin_in("S", caps["s"])
+        s += self.pin_in("S", caps["s"] / 8)
         for o, f, pre in (("Q", "IQ", "rise"), ("QN", "IQN", "fall")):
             s += [f"    pin ({o}) {{", "      direction : output;", f'      function : "{f}";']
             s += self.timing(q_arc if o == "Q" else L["en_q"][o], "EN", None, "rising_edge")

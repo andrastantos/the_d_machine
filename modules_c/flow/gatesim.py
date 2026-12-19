@@ -4,7 +4,7 @@ Usage: gatesim.py <lib> <synth dir> <out dir> [test ...]
 
   1. libverilog.py makes the cell models from <lib>.
   2. OpenSTA writes the SDF for <synth dir>/cpu_c.v: pass 1's clocks and input slews, the QN-load latch variants
-     (replace_cell), preset/clear arcs on. The SDF is made Icarus-readable: (min::max) -> (min:max:max), the
+     (replace_cell), the latch boards' unused EN load (set_load), preset/clear arcs on. The SDF is made Icarus-readable: (min::max) -> (min:max:max), the
      latches' edge qualifiers dropped, and a D -> Q path added to each latch with its EN -> Q delay (the library
      has no D -> Q arc: it times the latch as a flop). TYP=min picks the min delays instead.
   3. Each test program runs on the RTL (rtl/tb_fetch_av.py, or rtl/tb_cpu.py for tb_cpu) and on the netlist
@@ -113,6 +113,8 @@ def sdf(lib, synth, out):
            "set sta_preset_clear_arcs_enabled 1"]
     tcl += re.findall(r"^replace_cell (?!en_probe)\S+ \S+$", p1, re.M)
     tcl += re.findall(r"^(?:create_clock|set_input_transition|set_propagated_clock) .*$", p1, re.M)
+    # the latch boards' unused bits on the enable nets (pass 2 names the nets as cpu_c.v does)
+    tcl += re.findall(r"^set_load .*$", open(os.path.join(synth, "pass2.tcl")).read(), re.M)
     tcl += [f"write_sdf -digits 3 -divider / {out}/cpu.sta.sdf", "exit"]
     open(f"{out}/sdf.tcl", "w").write("\n".join(tcl) + "\n")
     sh(f"{STA} -no_init -exit {out}/sdf.tcl")

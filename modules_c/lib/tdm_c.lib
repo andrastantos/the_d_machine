@@ -2592,7 +2592,8 @@ library (tdm_c) {
   }
   /* One bit of the 8-bit latch board, as a flip-flop for STA (see the file header).
      Board: Q = D EN + Q /EN + D Q + S; QN = NOT Q. EN and S are common to the 8 bits of a board.
-     EN->Q timed with QN loaded 100 pF. */
+     EN->Q timed with QN loaded 100 pF.
+     Board loads: EN 103.290 pF, S 53.358 pF; each bit's pin has an eighth. */
   cell (LATCH) {
     area : 0.125;
     ff (IQ, IQN) {
@@ -2623,7 +2624,7 @@ library (tdm_c) {
     }
     pin (S) {
       direction : input;
-      capacitance : 56.358;
+      capacitance : 9.670;
     }
     pin (Q) {
       direction : output;
@@ -2750,7 +2751,8 @@ library (tdm_c) {
   }
   /* One bit of the 8-bit latch board, as a flip-flop for STA (see the file header).
      Board: Q = D EN + Q /EN + D Q + S; QN = NOT Q. EN and S are common to the 8 bits of a board.
-     EN->Q timed with QN loaded 30 pF. */
+     EN->Q timed with QN loaded 30 pF.
+     Board loads: EN 103.290 pF, S 53.358 pF; each bit's pin has an eighth. */
   cell (LATCH_QN30) {
     area : 0.125;
     ff (IQ, IQN) {
@@ -2781,7 +2783,7 @@ library (tdm_c) {
     }
     pin (S) {
       direction : input;
-      capacitance : 56.358;
+      capacitance : 9.670;
     }
     pin (Q) {
       direction : output;
@@ -2908,7 +2910,8 @@ library (tdm_c) {
   }
   /* One bit of the 8-bit latch board, as a flip-flop for STA (see the file header).
      Board: Q = D EN + Q /EN + D Q + S; QN = NOT Q. EN and S are common to the 8 bits of a board.
-     EN->Q timed with QN loaded 300 pF. */
+     EN->Q timed with QN loaded 300 pF.
+     Board loads: EN 103.290 pF, S 53.358 pF; each bit's pin has an eighth. */
   cell (LATCH_QN300) {
     area : 0.125;
     ff (IQ, IQN) {
@@ -2939,7 +2942,7 @@ library (tdm_c) {
     }
     pin (S) {
       direction : input;
-      capacitance : 56.358;
+      capacitance : 9.670;
     }
     pin (Q) {
       direction : output;
